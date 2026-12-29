@@ -1224,6 +1224,7 @@ pub struct LatestRemoteFrameStore {
     last_contiguous_tile_seq: AtomicU32,
     striped_tcp_mode: AtomicBool,
     reasm_oldest_inflight_seq: AtomicU32,
+    live_rtt_ms: AtomicU32,
     last_pli_gap: Mutex<Option<(u32, Instant)>>,
     last_arrival_ms: AtomicU64,
     recent_intervals_ms: Mutex<VecDeque<u64>>,
@@ -1252,6 +1253,7 @@ impl Default for LatestRemoteFrameStore {
             last_contiguous_tile_seq: AtomicU32::new(0),
             striped_tcp_mode: AtomicBool::new(false),
             reasm_oldest_inflight_seq: AtomicU32::new(0),
+            live_rtt_ms: AtomicU32::new(0),
             last_pli_gap: Mutex::new(None),
             last_arrival_ms: AtomicU64::new(0),
             recent_intervals_ms: Mutex::new(VecDeque::with_capacity(32)),
@@ -1350,6 +1352,45 @@ impl LatestRemoteFrameStore {
 
     pub fn set_reasm_oldest_inflight_seq(&self, seq: u32) {
         self.reasm_oldest_inflight_seq.store(seq, Ordering::Relaxed);
+    }
+
+    pub fn set_live_rtt_ms(&self, rtt_ms: u32) {
+        self.live_rtt_ms.store(rtt_ms, Ordering::Relaxed);
+    }
+
+    /// RTT-aware multi-packet UDP reassembly grace (`fb_94ee07d0`): preserves 35ms on LAN
+    /// (`rtt < 25ms`), while scaling to `3*RTT + 40ms` (`160..=480ms`) on WAN/5G so 1-2 RTT
+    /// selective NACK/RTX finishes before `frame_ws` triggers a PLI keyframe burst.
+    #[inline]
+    pub fn effective_udp_multipacket_reasm_grace_ms(rtt_ms: u32) -> u64 {
+        if rtt_ms < 25 {
+            UDP_MULTIPACKET_REASM_GRACE.as_millis() as u64
+        } else {
+            u64::from(rtt_ms).saturating_mul(3).saturating_add(40).clamp(160, 480)
+        }
+    }
+
+    /// RTT-aware single-packet gap grace (`fb_94ee07d0`): preserves 10ms on LAN (`rtt < 25ms`),
+    /// while scaling to `2*RTT + 25ms` (`100..=320ms`) on WAN/5G so 1-RTT NACK/RTX can recover a
+    /// dropped P-frame without firing an immediate PLI after 2 frames (`~33ms` @ 60fps).
+    #[inline]
+    pub fn effective_udp_single_pkt_drop_grace_ms(rtt_ms: u32) -> u64 {
+        if rtt_ms < 25 {
+            UDP_SINGLE_PKT_DROP_GRACE.as_millis() as u64
+        } else {
+            u64::from(rtt_ms).saturating_mul(2).saturating_add(25).clamp(100, 320)
+        }
+    }
+
+    /// RTT-aware `frame_ws` gap PLI rate limit (`fb_94ee07d0`): preserves 180ms on LAN, while
+    /// scaling to `6*RTT` (`450..=1200ms`) on WAN/5G to prevent giant IDR storms.
+    #[inline]
+    pub fn effective_pli_rate_limit_ms(rtt_ms: u32) -> u64 {
+        if rtt_ms < 25 {
+            180
+        } else {
+            u64::from(rtt_ms).saturating_mul(6).clamp(450, 1_200)
+        }
     }
 
     pub fn last_delivered_h264_seq(&self) -> u32 {
@@ -1802,10 +1843,11 @@ impl LatestRemoteFrameStore {
     }
 
     fn check_pli_rate_limit(&self, gap_marker: u32) -> bool {
+        let min_pli_ms = Self::effective_pli_rate_limit_ms(self.live_rtt_ms.load(Ordering::Relaxed));
         if let Ok(mut guard) = self.last_pli_gap.lock() {
             let due = match *guard {
                 Some((prev_seq, prev_at)) => {
-                    prev_seq != gap_marker || prev_at.elapsed() >= Duration::from_millis(180)
+                    prev_seq != gap_marker || prev_at.elapsed() >= Duration::from_millis(min_pli_ms)
                 }
                 None => true,
             };
@@ -1886,14 +1928,21 @@ impl LatestRemoteFrameStore {
         let Some(idx) = chosen_idx else {
             let future_len = hq.len().saturating_sub(first_future_idx);
             let first_future_arrived_at = hq[first_future_idx].1;
+            let live_rtt_ms = self.live_rtt_ms.load(Ordering::Relaxed);
             let expired = if self.striped_tcp_mode.load(Ordering::Relaxed) {
                 first_future_arrived_at.elapsed() >= STRIPED_REORDER_GRACE
             } else if self.reasm_oldest_inflight_seq.load(Ordering::Relaxed) == expected {
-                first_future_arrived_at.elapsed() >= UDP_MULTIPACKET_REASM_GRACE
-            } else if future_len >= 2 {
+                first_future_arrived_at.elapsed()
+                    >= Duration::from_millis(Self::effective_udp_multipacket_reasm_grace_ms(
+                        live_rtt_ms,
+                    ))
+            } else if live_rtt_ms < 25 && future_len >= 2 {
                 true
             } else {
-                first_future_arrived_at.elapsed() >= UDP_SINGLE_PKT_DROP_GRACE
+                first_future_arrived_at.elapsed()
+                    >= Duration::from_millis(Self::effective_udp_single_pkt_drop_grace_ms(
+                        live_rtt_ms,
+                    ))
             };
             drop(hq);
             let gap_marker = eff_last_seq.max(1);
@@ -3443,11 +3492,28 @@ fn pre_first_frame_stall_tick_limit(
 }
 
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 fn udp_loss_pli_interval_ms(streak: u8) -> u64 {
     match streak {
         0 => 180,
         1 => 400,
         _ => 800,
+    }
+}
+
+/// RTT-aware UDP-loss PLI backoff (`fb_94ee07d0`): preserves snappy `180/400/800ms` on LAN
+/// (`< 25ms` RTT) while scaling to `450..3000ms` on 5G/WAN P2P (`>= 25ms` RTT) so selective
+/// NACK/RTX finishes recovering dropped packets instead of blasting 1+ giant 2K IDR per second.
+#[inline]
+fn udp_loss_pli_interval_ms_for_rtt(streak: u8, eff_rtt_ms: u32) -> u64 {
+    if eff_rtt_ms < 25 {
+        return udp_loss_pli_interval_ms(streak);
+    }
+    let rtt = u64::from(eff_rtt_ms);
+    match streak {
+        0 => rtt.saturating_mul(5).clamp(450, 1_000),
+        1 => rtt.saturating_mul(10).clamp(900, 1_800),
+        _ => rtt.saturating_mul(16).clamp(1_600, 3_000),
     }
 }
 
@@ -3467,9 +3533,32 @@ pub fn should_emit_udp_only_drought_pli(now_ms: u64, last_pli_ms: u64, streak: u
 }
 
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 fn should_request_no_progress_pli(consecutive_no_progress: u32, stall_elapsed: Duration) -> bool {
     (consecutive_no_progress >= 3 && stall_elapsed >= Duration::from_millis(40))
         || stall_elapsed >= Duration::from_millis(250)
+}
+
+/// RTT- & in-flight-aware `no_progress` PLI trigger (`fb_94ee07d0`): on WAN (`>= 25ms` RTT) when
+/// an older predecessor frame is still actively in-flight in `UdpVideoReassembler` awaiting NACK/RTX,
+/// wait `>= 3 * RTT` (`220..600ms`) so NACK can complete before escalating to a full IDR PLI.
+#[inline]
+fn should_request_no_progress_pli_for_rtt(
+    consecutive_no_progress: u32,
+    stall_elapsed: Duration,
+    eff_rtt_ms: u32,
+    has_inflight_recovery: bool,
+) -> bool {
+    if eff_rtt_ms < 25 {
+        return should_request_no_progress_pli(consecutive_no_progress, stall_elapsed);
+    }
+    let min_wait_ms = if has_inflight_recovery {
+        u64::from(eff_rtt_ms).saturating_mul(3).clamp(220, 600)
+    } else {
+        u64::from(eff_rtt_ms).saturating_mul(2).clamp(160, 400)
+    };
+    (consecutive_no_progress >= 3 && stall_elapsed >= Duration::from_millis(min_wait_ms))
+        || stall_elapsed >= Duration::from_millis(min_wait_ms.saturating_add(180))
 }
 
 fn compute_client_udp_demote_until_ms(via_relay: bool, now_ms: u64, next_round: u8) -> u64 {
@@ -6388,6 +6477,7 @@ impl KrpRemoteClient {
                                         last_tcp_v_ms,
                                     ) {
                                         cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
+                                        cli_udp.frames.set_live_rtt_ms(rtt);
                                     }
                                 }
                                 let prev_confirm =
@@ -6488,13 +6578,15 @@ impl KrpRemoteClient {
                                     .pending_ack_flags
                                     .fetch_or(VIDEO_ACK_FLAG_FEC_RECOVERED, Ordering::Relaxed);
                             }
+                            let eff_rtt_ms = cli_udp.live_rtt_ms.load(Ordering::Relaxed);
                             if outcome.loss_detected {
                                 cli_udp.udp_loss_events_count.fetch_add(1, Ordering::Relaxed);
                                 cli_udp
                                     .pending_ack_flags
                                     .fetch_or(VIDEO_ACK_FLAG_UDP_LOSS_HINT, Ordering::Relaxed);
                                 let streak = loss_pli_streak.load(Ordering::Relaxed);
-                                let min_pli_ms = udp_loss_pli_interval_ms(streak);
+                                let min_pli_ms =
+                                    udp_loss_pli_interval_ms_for_rtt(streak, eff_rtt_ms);
                                 if last_pli_at.elapsed() >= Duration::from_millis(min_pli_ms) {
                                     *last_pli_at = Instant::now();
                                     loss_pli_streak.store(streak.saturating_add(1), Ordering::Relaxed);
@@ -6514,7 +6606,9 @@ impl KrpRemoteClient {
                                     }
                                     *no_progress_streak = 0;
                                     *first_no_progress_at = None;
-                                    if !outcome.loss_detected {
+                                    if !outcome.loss_detected
+                                        && last_pli_at.elapsed() >= Duration::from_secs(3)
+                                    {
                                         loss_pli_streak.store(0, Ordering::Relaxed);
                                     }
                                     cli_udp
@@ -6554,12 +6648,16 @@ impl KrpRemoteClient {
                                         *no_progress_streak =
                                             no_progress_streak.saturating_add(1);
                                         let stall_since = *first_no_progress_at.get_or_insert(now);
-                                        if should_request_no_progress_pli(
+                                        if should_request_no_progress_pli_for_rtt(
                                             *no_progress_streak,
                                             now.saturating_duration_since(stall_since),
+                                            eff_rtt_ms,
+                                            reasm.has_inflight(),
                                         ) {
                                             let streak = loss_pli_streak.load(Ordering::Relaxed);
-                                            let min_pli_ms = udp_loss_pli_interval_ms(streak);
+                                            let min_pli_ms = udp_loss_pli_interval_ms_for_rtt(
+                                                streak, eff_rtt_ms,
+                                            );
                                             if last_pli_at.elapsed()
                                                 >= Duration::from_millis(min_pli_ms)
                                             {
@@ -8836,6 +8934,7 @@ impl KrpRemoteClient {
                                     && self.last_tcp_video_rx_ms.load(Ordering::Relaxed) == 0
                                 {
                                     self.live_rtt_ms.store(sample_ms, Ordering::Relaxed);
+                                    self.frames.set_live_rtt_ms(sample_ms);
                                 }
                                 return Some(sample_ms);
                             }
@@ -11509,6 +11608,7 @@ impl KrpRemoteClient {
                                         if cur_us >= sent_us {
                                             let rtt = rtt_filter.record_rtt_us(cur_us - sent_us);
                                             cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
+                                        cli_udp.frames.set_live_rtt_ms(rtt);
                                         }
                                     }
                                 }
@@ -11559,6 +11659,7 @@ impl KrpRemoteClient {
                                             .pending_ack_flags
                                             .fetch_or(VIDEO_ACK_FLAG_FEC_RECOVERED, Ordering::Relaxed);
                                     }
+                                    let eff_rtt_ms = cli_udp.live_rtt_ms.load(Ordering::Relaxed);
                                     if outcome.loss_detected {
                                         cli_udp
                                             .udp_loss_events_count
@@ -11566,7 +11667,10 @@ impl KrpRemoteClient {
                                         cli_udp
                                             .pending_ack_flags
                                             .fetch_or(VIDEO_ACK_FLAG_UDP_LOSS_HINT, Ordering::Relaxed);
-                                        let min_pli_ms = udp_loss_pli_interval_ms(loss_pli_streak);
+                                        let min_pli_ms = udp_loss_pli_interval_ms_for_rtt(
+                                            loss_pli_streak,
+                                            eff_rtt_ms,
+                                        );
                                         if last_pli_at.elapsed() >= Duration::from_millis(min_pli_ms) {
                                             last_pli_at = Instant::now();
                                             loss_pli_streak = loss_pli_streak.saturating_add(1);
@@ -11582,7 +11686,9 @@ impl KrpRemoteClient {
                                         if ingest_inbound_video_packet(&cli_udp, &full_pkt) {
                                             no_progress_streak = 0;
                                             first_no_progress_at = None;
-                                            if !outcome.loss_detected {
+                                            if !outcome.loss_detected
+                                                && last_pli_at.elapsed() >= Duration::from_secs(3)
+                                            {
                                                 loss_pli_streak = 0;
                                             }
                                             cli_udp
@@ -11603,12 +11709,17 @@ impl KrpRemoteClient {
                                                     no_progress_streak.saturating_add(1);
                                                 let stall_since =
                                                     *first_no_progress_at.get_or_insert(now);
-                                                if should_request_no_progress_pli(
+                                                if should_request_no_progress_pli_for_rtt(
                                                     no_progress_streak,
                                                     now.saturating_duration_since(stall_since),
+                                                    eff_rtt_ms,
+                                                    reasm.has_inflight(),
                                                 ) {
                                                     let min_pli_ms =
-                                                        udp_loss_pli_interval_ms(loss_pli_streak);
+                                                        udp_loss_pli_interval_ms_for_rtt(
+                                                            loss_pli_streak,
+                                                            eff_rtt_ms,
+                                                        );
                                                     if last_pli_at.elapsed()
                                                         >= Duration::from_millis(min_pli_ms)
                                                     {
@@ -16813,6 +16924,31 @@ mod tests {
         assert!(!should_request_no_progress_pli(3, Duration::from_millis(39)));
         assert!(should_request_no_progress_pli(3, Duration::from_millis(40)));
         assert!(should_request_no_progress_pli(1, Duration::from_millis(250)));
+
+        // WAN P2P (`fb_94ee07d0`, 70ms RTT): PLI interval scales with RTT and `no_progress`
+        // waits for in-flight NACK/RTX (`>= 3 * RTT`) instead of firing at 40ms.
+        assert_eq!(udp_loss_pli_interval_ms_for_rtt(0, 10), 180);
+        assert_eq!(udp_loss_pli_interval_ms_for_rtt(0, 70), 450);
+        assert_eq!(udp_loss_pli_interval_ms_for_rtt(1, 70), 900);
+        assert_eq!(udp_loss_pli_interval_ms_for_rtt(2, 70), 1_600);
+        assert!(!should_request_no_progress_pli_for_rtt(
+            3,
+            Duration::from_millis(120),
+            70,
+            true
+        ));
+        assert!(should_request_no_progress_pli_for_rtt(
+            3,
+            Duration::from_millis(220),
+            70,
+            true
+        ));
+        assert_eq!(LatestRemoteFrameStore::effective_udp_multipacket_reasm_grace_ms(10), 35);
+        assert_eq!(LatestRemoteFrameStore::effective_udp_single_pkt_drop_grace_ms(10), 10);
+        assert_eq!(LatestRemoteFrameStore::effective_pli_rate_limit_ms(10), 180);
+        assert_eq!(LatestRemoteFrameStore::effective_udp_multipacket_reasm_grace_ms(60), 220);
+        assert_eq!(LatestRemoteFrameStore::effective_udp_single_pkt_drop_grace_ms(60), 145);
+        assert_eq!(LatestRemoteFrameStore::effective_pli_rate_limit_ms(60), 450);
 
         // Healthy continuous UDP frames < 60s keep demote_round; >= 60s reset demote_round to 0.
         assert!(!track.on_healthy_udp_frame(1_301_000, 1_300_500));

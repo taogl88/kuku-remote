@@ -11,8 +11,8 @@
     "kukuvm/kuku-apk",
     "kukuvm/kuku-gfx"
   ],
-  "manifestHash": "d5ed798d785cd23d1b6929bc43ba80b527aa90b1177637c4a1dac42df58e377a",
-  "count": 12,
+  "manifestHash": "2a008eb86f2f1b79782f54f0e00e59553f94d64bab5e79442b6bff300f006a8c",
+  "count": 13,
   "contributors": [
     {
       "githubLogin": "WilliamWang1721",
@@ -153,6 +153,17 @@
       "firstContributionAt": null,
       "source": "community_acknowledgement",
       "note": "PR #123 integrated (single-subscriber window-drag encode backlog draining)"
+    },
+    {
+      "githubLogin": "YozoraTempest",
+      "githubId": 54313560,
+      "profileUrl": "https://github.com/YozoraTempest",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/54313560?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "PR #126 integrated (Linux niri DRM single & multi-monitor absolute pointer mapping)"
     }
   ]
 }

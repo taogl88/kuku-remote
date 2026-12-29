@@ -363,7 +363,10 @@
     "searchKwAccountCloudSync": "偏好 雲端 加密 同步 設定 備份 E2EE prefs cloud sync encrypted",
     "searchKwAccountOAuth": "密碼 第三方 登入 綁定 變更密碼 GitHub Google Apple OAuth OIDC password",
     "hideSidebarBtn": "隱藏左側選單",
-    "showSidebarBtn": "顯示左側選單"
+    "showSidebarBtn": "顯示左側選單",
+    "collapseRailBtn": "收起為圖示導覽軌",
+    "expandRailBtn": "展開完整側邊欄",
+    "openDeviceFlyout": "全部裝置 ({count}) · 點擊檢索"
   },
   "app": {
     "brand": "KuKu 遠端",
@@ -746,6 +749,8 @@
     "vmGuardViewOnlyBtn": "僅切換檢視（暫不開機）",
     "bgKeepaliveHint": "背景已保活 · 點擊瞬回畫面",
     "tapToControl": "進入遠控",
+    "swipeTransferAction": "傳檔案",
+    "swipeTransferOfflineHint": "裝置離線或未開啟被控，暫不可傳檔案",
     "manageAction": "管理",
     "deleteAction": "刪除",
     "deleteDeviceBtn": "刪除裝置",
@@ -925,7 +930,7 @@
     "proHostDisplayResCurrent": "目前 {w}×{h}",
     "proHostDisplayResAppliedToast": "已將被控端螢幕切換為 {res}",
     "proHostDisplayResRestoredToast": "已恢復被控端原始螢幕解析度 ({res})",
-    "proHudStatsToggle": "頂部列展示影格率",
+    "proHudStatsToggle": "頂部列影格率與網速",
     "proSectionInput": "滑鼠與操控",
     "proGameMouseLock": "遊戲鎖鼠 (FPS)",
     "proViewOnly": "僅觀看模式",

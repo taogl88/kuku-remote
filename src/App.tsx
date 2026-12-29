@@ -25,7 +25,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { ArrowLeft, Copy, FolderOpen, House, LoaderCircle, Monitor, MonitorOff, PanelsTopLeft, ShieldAlert, X } from "lucide-react";
+import { ArrowLeft, Copy, House, LoaderCircle, Monitor, MonitorOff, PanelsTopLeft, ShieldAlert, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -182,14 +182,16 @@ import {
 void probeWebCodecsH264();
 import {
   KuKuBotLogo,
-  MonitorIcon,
   MoonIcon,
-  RemoteAssistPlusIcon,
   ScanConnectIcon,
   SunIcon,
-  UserAvatarIcon,
   WirelessSecondDisplayIcon,
 } from "./components/Icons";
+import { MobileWorkspaceTabBar } from "./components/WorkspaceChrome";
+import {
+  resolveMobileSectionMotion,
+  type MobilePageMotionKind,
+} from "./utils/mobileNavMotion";
 import {
   buildEligibleSecondDisplayHosts,
   type WirelessDesktopHostOption,
@@ -247,7 +249,6 @@ import type {
   PortMappingUpsertInput,
 } from "./types/remote";
 import { PluginSlotErrorBoundary } from "./plugins/PluginSlotHost";
-import { PluginActionSlot } from "./plugins/PluginActionSlot";
 import {
   hydratePluginRegistryFromNativeHost,
   pluginRegistry,
@@ -1311,6 +1312,43 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<
     "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "plugins" | "terminal" | "assist"
   >("devices");
+  const prevMobileSectionRef = useRef(activeSection);
+  const [mobilePageMotion, setMobilePageMotion] = useState<MobilePageMotionKind>("none");
+  const mobilePageMotionTimerRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    const prev = prevMobileSectionRef.current;
+    prevMobileSectionRef.current = activeSection;
+    if (prev === activeSection) return;
+    if (mobilePageMotionTimerRef.current !== null) {
+      window.clearTimeout(mobilePageMotionTimerRef.current);
+      mobilePageMotionTimerRef.current = null;
+    }
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      setMobilePageMotion("none");
+      return;
+    }
+    const nextMotion = resolveMobileSectionMotion(prev, activeSection);
+    setMobilePageMotion(nextMotion);
+    if (nextMotion !== "none") {
+      mobilePageMotionTimerRef.current = window.setTimeout(() => {
+        mobilePageMotionTimerRef.current = null;
+        setMobilePageMotion("none");
+      }, 310);
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    return () => {
+      if (mobilePageMotionTimerRef.current !== null) {
+        window.clearTimeout(mobilePageMotionTimerRef.current);
+      }
+    };
+  }, []);
   const portMappingPluginEnabled = usePluginEnabled("kuku.port-mapping");
   const terminalPluginEnabled = usePluginEnabled("kuku.terminal");
   const folderMappingPluginEnabled = usePluginEnabled("kuku.folder-mapping");
@@ -12550,6 +12588,29 @@ export default function App() {
   const activeStreamTargetIdInSessionRef = useRef<string | null>(null);
   const subscribedHostInWindowRef = useRef<string | null>(null);
   const lastAppliedStreamQualityRef = useRef<{ hostId: string; sig: string } | null>(null);
+  const streamQualityCoalesceTimerRef = useRef<number | null>(null);
+  const pendingStreamQualityRpcRef = useRef<{
+    hostId: string;
+    targetId: string;
+    wirePreset: StreamQualityPreset;
+    fpsVal: number;
+    maxHeightPx: number | null;
+    customBitrateKbps: number | null;
+    isDynamicFps: boolean;
+    resolvedYuv444: boolean;
+    resolvedDataSaver: boolean;
+    effectivePreferredCodec: PreferredVideoCodec;
+    nextQualitySig: string;
+    requestKeyframe: boolean;
+  } | null>(null);
+  const clearPendingStreamQualityCoalesce = useCallback(() => {
+    if (streamQualityCoalesceTimerRef.current != null) {
+      window.clearTimeout(streamQualityCoalesceTimerRef.current);
+      streamQualityCoalesceTimerRef.current = null;
+    }
+    pendingStreamQualityRpcRef.current = null;
+  }, []);
+  useEffect(() => clearPendingStreamQualityCoalesce, [clearPendingStreamQualityCoalesce]);
   const streamHotSwitchRef = useRef<{
     hostId: string;
     switchTarget: (nextTargetId: string) => void;
@@ -12603,6 +12664,7 @@ export default function App() {
     if (switchedHost) {
       activeStreamTargetIdInSessionRef.current = null;
       lastAppliedStreamQualityRef.current = null;
+      clearPendingStreamQualityCoalesce();
       sessionHybridBlockedRef.current = false;
       hybridModeRpcGenRef.current += 1;
       hybridModeRpcActiveGenRef.current = 0;
@@ -12707,11 +12769,13 @@ export default function App() {
       }
     } else if (!activeHostConnected) {
       lastAppliedStreamQualityRef.current = null;
+      clearPendingStreamQualityCoalesce();
       streamSessionStartedAtRef.current = null;
       setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
     }
     if (!streamShouldRun || !activeHostId || !hasActiveTarget) {
       streamSessionStartedAtRef.current = null;
+      clearPendingStreamQualityCoalesce();
       const prevSubHost = subscribedHostInWindowRef.current;
       const prevSubTarget = activeStreamTargetIdInSessionRef.current;
       if (prevSubHost) {
@@ -15067,6 +15131,7 @@ export default function App() {
     return () => {
       cancelled = true;
       frameWsCursorLiveRef.current = false;
+      clearPendingStreamQualityCoalesce();
       if (streamHotSwitchRef.current?.hostId === activeHostId) {
         streamHotSwitchRef.current = null;
       }
@@ -15137,6 +15202,7 @@ export default function App() {
     activeTargetRunnable,
     streamReconnectNonce,
     isDedicatedSlotWindow,
+    clearPendingStreamQualityCoalesce,
   ]);
 
   // Companion <50ms hot monitor switch effect:
@@ -17458,7 +17524,7 @@ export default function App() {
     if (lastDirectAt > 0 && Date.now() - lastDirectAt > RECENT_DIRECT_P2P_TTL_MS) {
       recentDirectP2pAtRef.current.delete(activeHostId);
     }
-    const SILENT_UPGRADE_BACKOFF_MS = [3_000, 12_000, 30_000, 90_000, 240_000] as const;
+    const SILENT_UPGRADE_BACKOFF_MS = [3_000, 6_000, 15_000, 45_000, 120_000] as const;
     let cancelled = false;
     let timer = 0;
     let step = 0;
@@ -17965,8 +18031,6 @@ export default function App() {
       effectivePreferredCodec
     );
     if (
-      sameConnectedHost &&
-      prevTrigger.activeTargetId !== nextTrigger.activeTargetId &&
       lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
       lastAppliedStreamQualityRef.current.sig === nextQualitySig
     ) {
@@ -17981,6 +18045,7 @@ export default function App() {
       prevMaxHeightPx !== null &&
       (maxHeightPx === null || maxHeightPx > prevMaxHeightPx);
     const sendQuality = () => {
+      clearPendingStreamQualityCoalesce();
       prevAutoMaxHeightRef.current = { hostId: activeHostId, maxHeightPx };
       lastAppliedStreamQualityRef.current = {
         hostId: activeHostId,
@@ -18037,6 +18102,7 @@ export default function App() {
     stageStreamHint.viewportPhysicalShortPx,
     stageStreamHint.viewportPhysicalLongPx,
     stageStreamHint.minAutoShortPx,
+    clearPendingStreamQualityCoalesce,
   ]);
 
   // Native HTML5 Gamepad -> KRP `OP_INPUT_GAMEPAD` (0% CPU when no physical controller is attached).
@@ -18628,13 +18694,21 @@ export default function App() {
         resolvedDataSaver,
         effectivePreferredCodec
       );
+      const prevPendingForSameHost =
+        pendingStreamQualityRpcRef.current?.hostId === activeHost.host_id
+          ? pendingStreamQualityRpcRef.current
+          : null;
+      const shouldRequestKeyframe =
+        Boolean(prevPendingForSameHost?.requestKeyframe) ||
+        nextYuv444 !== undefined ||
+        nextDataSaver !== undefined;
       lastAppliedStreamQualityRef.current = {
         hostId: activeHost.host_id,
         sig: nextQualitySig,
       };
-      void setRemoteStreamQualityWithYuv444(
-        activeHost.host_id,
-        activeTarget.id,
+      pendingStreamQualityRpcRef.current = {
+        hostId: activeHost.host_id,
+        targetId: activeTarget.id,
         wirePreset,
         fpsVal,
         maxHeightPx,
@@ -18642,22 +18716,47 @@ export default function App() {
         isDynamicFps,
         resolvedYuv444,
         resolvedDataSaver,
-        effectivePreferredCodec
-      )
-        .then(() => {
-          if (nextYuv444 !== undefined || nextDataSaver !== undefined) {
-            void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
-          }
-        })
-        .catch((err) => {
-          if (
-            lastAppliedStreamQualityRef.current?.hostId === activeHost.host_id &&
-            lastAppliedStreamQualityRef.current.sig === nextQualitySig
-          ) {
-            lastAppliedStreamQualityRef.current = null;
-          }
-          showToast(localizeRemoteError(err, t));
-        });
+        effectivePreferredCodec,
+        nextQualitySig,
+        requestKeyframe: shouldRequestKeyframe,
+      };
+      if (streamQualityCoalesceTimerRef.current != null) {
+        window.clearTimeout(streamQualityCoalesceTimerRef.current);
+      }
+      streamQualityCoalesceTimerRef.current = window.setTimeout(() => {
+        streamQualityCoalesceTimerRef.current = null;
+        const payload = pendingStreamQualityRpcRef.current;
+        pendingStreamQualityRpcRef.current = null;
+        if (!payload || activeHostIdRef.current !== payload.hostId) {
+          return;
+        }
+        void setRemoteStreamQualityWithYuv444(
+          payload.hostId,
+          payload.targetId,
+          payload.wirePreset,
+          payload.fpsVal,
+          payload.maxHeightPx,
+          payload.customBitrateKbps,
+          payload.isDynamicFps,
+          payload.resolvedYuv444,
+          payload.resolvedDataSaver,
+          payload.effectivePreferredCodec
+        )
+          .then(() => {
+            if (payload.requestKeyframe) {
+              void remoteApi.requestRemoteKeyframe(payload.hostId).catch(() => {});
+            }
+          })
+          .catch((err) => {
+            if (
+              lastAppliedStreamQualityRef.current?.hostId === payload.hostId &&
+              lastAppliedStreamQualityRef.current.sig === payload.nextQualitySig
+            ) {
+              lastAppliedStreamQualityRef.current = null;
+            }
+            showToast(localizeRemoteError(err, t));
+          });
+      }, 150);
     },
     [
       activeHost,
@@ -28801,204 +28900,219 @@ export default function App() {
           />
         )}
 
-        {activeSection === "devices" && (
-          <DeviceDashboard
-            t={t}
-            isMobile={isMobileUi}
-            cloudEnabled={cloudEnabled}
-            account={account}
-            privateCloud={privateCloud}
-            hosts={hosts}
-            cloudNodes={cloudNodes}
-            discovered={discovered}
-            bookmarks={bookmarks}
-            thumbnails={thumbnails}
-            hostSessionScopes={hostSessionScopes}
-            agentHostStatus={agentHostStatus}
-            deviceFilter={deviceFilter}
-            setDeviceFilter={setDeviceFilter}
-            searchQuery={searchQuery}
-            setSearchQuery={setSearchQuery}
-            collapsedGroups={collapsedGroups}
-            toggleGroupCollapse={toggleGroupCollapse}
-            scanning={scanning}
-            connecting={connecting}
-            activeHostId={activeHost?.host_id ?? null}
-            activeTargetId={activeTarget?.id ?? null}
-            onScanLan={() => void handleScanLan()}
-            onRefreshSync={() => {
-              void handleScanLan();
-              void refreshHosts();
-              if (account?.signed_in && account.cloud_url) {
-                void remoteApi
-                  .listCloudMeshNodes()
-                  .then((nodes) => applyCloudNodeSources({ official: nodes }))
-                  .catch((e) => showToast(localizeRemoteError(e, t)));
-              }
-              void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
-            }}
-            onOpenAddModal={() => {
-              setAddDeviceInitialTab("peer_id");
-              setAddDeviceModalOpen(true);
-            }}
-            onOpenAuthModal={(mode) => {
-              setAuthMode(mode);
-              setAccountModalOpen(true);
-            }}
-            onOpenAgentSettings={openSettings}
-            onOpenRelaySettings={() => openSettings("private_net")}
-            onEnterVmControl={(hostId, target, viewOnly) =>
-              handleEnterVmControl(hostId, target, viewOnly)
-            }
-            onEnterCloudTarget={(node, targetId, dest, viewOnly) =>
-              handleConnectCloudMesh(node, targetId, dest, viewOnly)
-            }
-            onSelectConnectedTarget={(h, tg, dest, viewOnly) =>
-              handleSelectConnectedTarget(h, tg, dest, viewOnly)
-            }
-            onConnectCloudNode={(node, targetId, viewOnly) =>
-              handleConnectCloudMesh(node, targetId, "window", viewOnly)
-            }
-            onConnectAddr={(label, addr, requiresPin, savedPin) => {
-              void requiresPin;
-              void handleConnect(addr, savedPin?.trim() ? savedPin.trim() : null, label);
-            }}
-            onConnectPeerId={(peerCode, savedPin) => {
-              triggerConnectAssistInput(peerCode, savedPin?.trim() ?? "");
-            }}
-            onPromptPasswordConnect={({ label, meshNode, addr }) => {
-              setPinPromptInput("");
-              setPinPromptTotpInput("");
-              setPinPromptTotpUseRecovery(false);
-              if (meshNode) {
-                setPinPrompt({
-                  label,
-                  meshNode,
-                  meshTargetId: meshNode.targets[0]?.id,
-                  meshDest: "window",
-                });
-              } else if (addr) {
-                setPinPrompt({ label, addr });
-              }
-            }}
-            onControlTarget={(hostId, targetId, action) => {
-              if (action === "start") {
-                const foundHost = hosts.find((h) => h.host_id === hostId);
-                const found = foundHost?.targets.find((tg) => tg.id === targetId);
-                if (foundHost && found) {
-                  startTargetIfNeeded(foundHost, found);
-                  return;
-                }
-              }
-              void remoteApi
-                .controlRemoteTarget(hostId, targetId, action)
-                .then(refreshHosts)
-                .catch((e) => {
-                  showToast(localizeRemoteError(e, t));
-                  void refreshHosts();
-                });
-            }}
-            onRefreshHostTargets={(hostId) => {
-              void remoteApi
-                .refreshHostTargets(hostId)
-                .then(refreshHosts)
-                .catch((e) => {
-                  showToast(localizeRemoteError(e, t));
-                  void refreshHosts();
-                });
-            }}
-            onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
-            onHostPowerActionSent={handleHostPowerActionSent}
-            outgoingConnectedCount={outgoingConnectedCount}
-            onDisconnectAllHosts={handleDisconnectAllHosts}
-            deviceMetaMap={deviceMetaMap}
-            onSetDeviceRemark={setDeviceRemark}
-            onRemoveCloudDevice={(deviceId, lanAddrs, displayName) =>
-              handleRemoveCloudDevice(deviceId, lanAddrs, displayName, "hosts.deviceRemovedToast")
-            }
-            onRemoveBookmark={(hostId, addr, label) => {
-              void remoteApi
-                .removeSavedBookmark(hostId, addr)
-                .then((next) => {
-                  applyBookmarks(next);
-                  showToast(t("hosts.deviceRemovedToast", { name: label }));
-                })
-                .catch((e) => showToast(localizeRemoteError(e, t)));
-            }}
-            onUpdateHostEndpoints={handleUpdateHostEndpoints}
-            onReconnectWithEndpoint={(devId, payload) =>
-              handleReconnectWithEndpoint(devId, payload)
-            }
-            onShowToast={showToast}
-            hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
-            onOpenWirelessSecondDisplay={(preferredHostId) =>
-              handleOpenWirelessSecondDisplay(preferredHostId)
-            }
-            onOpenPortMapping={
-              portMappingPluginEnabled
-                ? (devId, opts) => handleOpenPortMapping(devId, undefined, opts)
-                : undefined
-            }
-            portMappingActiveCountByDevice={
-              portMappingPluginEnabled ? portMappingActiveCountByDevice : undefined
-            }
-            portMappingTotalActiveCount={
-              portMappingPluginEnabled ? portMappingTotalActiveCount : 0
-            }
-            onOpenFolderMapping={
-              folderMappingPluginEnabled ? (devId) => handleOpenFolderMapping(devId) : undefined
-            }
-            folderMappingRuleCountByDevice={
-              folderMappingPluginEnabled ? folderMappingRuleCountByDevice : undefined
-            }
-            sshFallbackByDevice={sshFallbackByDevice}
-            onOpenSshFallbackConfig={
-              terminalPluginEnabled
-                ? (dev) =>
-                    setSshFallbackModalTarget({
-                      deviceId: dev.deviceId,
-                      displayName: dev.displayName,
-                      defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
-                    })
-                : undefined
-            }
-            onOpenSshFallbackTerminal={
-              terminalPluginEnabled
-                ? (dev) => {
-                    const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
-                    setSshTerminalContext({
-                      deviceId: dev.deviceId,
-                      displayName: dev.displayName,
-                      osPlatform: dev.osPlatform,
-                      mode: "ssh_fallback",
-                      meshNode: matchedNode,
-                    });
-                    setActiveSection("terminal");
-                  }
-                : undefined
-            }
-            onWakeSuccess={handleWolWakeSuccess}
-            backHandlerRef={dashboardBackHandlerRef}
-            agentOnlyModeEnabled={Boolean(agentHostStatus?.agent_only_mode_enabled)}
-            onOpenSecuritySettings={() => openSettings("security")}
-          />
-        )}
-
         {activeSection === "stage" && renderStageView(false)}
 
         {activeSection === "terminal" && renderTerminalView()}
 
-        {activeSection === "assist" && renderMobileAssistView()}
+        {activeSection !== "stage" && activeSection !== "terminal" && (
+          <div
+            key={`mob-page-${activeSection}`}
+            className="ku-mobile-page-slot"
+            data-mobile-motion={
+              isMobileUi && mobilePageMotion !== "none" ? mobilePageMotion : undefined
+            }
+            onAnimationEnd={(e) => {
+              if (e.target === e.currentTarget) {
+                setMobilePageMotion("none");
+              }
+            }}
+          >
+            {activeSection === "devices" && (
+              <DeviceDashboard
+                t={t}
+                isMobile={isMobileUi}
+                cloudEnabled={cloudEnabled}
+                account={account}
+                privateCloud={privateCloud}
+                hosts={hosts}
+                cloudNodes={cloudNodes}
+                discovered={discovered}
+                bookmarks={bookmarks}
+                thumbnails={thumbnails}
+                hostSessionScopes={hostSessionScopes}
+                agentHostStatus={agentHostStatus}
+                deviceFilter={deviceFilter}
+                setDeviceFilter={setDeviceFilter}
+                searchQuery={searchQuery}
+                setSearchQuery={setSearchQuery}
+                collapsedGroups={collapsedGroups}
+                toggleGroupCollapse={toggleGroupCollapse}
+                scanning={scanning}
+                connecting={connecting}
+                activeHostId={activeHost?.host_id ?? null}
+                activeTargetId={activeTarget?.id ?? null}
+                onScanLan={() => void handleScanLan()}
+                onRefreshSync={() => {
+                  void handleScanLan();
+                  void refreshHosts();
+                  if (account?.signed_in && account.cloud_url) {
+                    void remoteApi
+                      .listCloudMeshNodes()
+                      .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                      .catch((e) => showToast(localizeRemoteError(e, t)));
+                  }
+                  void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
+                }}
+                onOpenAddModal={() => {
+                  setAddDeviceInitialTab("peer_id");
+                  setAddDeviceModalOpen(true);
+                }}
+                onOpenAuthModal={(mode) => {
+                  setAuthMode(mode);
+                  setAccountModalOpen(true);
+                }}
+                onOpenAgentSettings={openSettings}
+                onOpenRelaySettings={() => openSettings("private_net")}
+                onEnterVmControl={(hostId, target, viewOnly) =>
+                  handleEnterVmControl(hostId, target, viewOnly)
+                }
+                onEnterCloudTarget={(node, targetId, dest, viewOnly) =>
+                  handleConnectCloudMesh(node, targetId, dest, viewOnly)
+                }
+                onSelectConnectedTarget={(h, tg, dest, viewOnly) =>
+                  handleSelectConnectedTarget(h, tg, dest, viewOnly)
+                }
+                onConnectCloudNode={(node, targetId, viewOnly) =>
+                  handleConnectCloudMesh(node, targetId, "window", viewOnly)
+                }
+                onConnectAddr={(label, addr, requiresPin, savedPin) => {
+                  void requiresPin;
+                  void handleConnect(addr, savedPin?.trim() ? savedPin.trim() : null, label);
+                }}
+                onConnectPeerId={(peerCode, savedPin) => {
+                  triggerConnectAssistInput(peerCode, savedPin?.trim() ?? "");
+                }}
+                onPromptPasswordConnect={({ label, meshNode, addr }) => {
+                  setPinPromptInput("");
+                  setPinPromptTotpInput("");
+                  setPinPromptTotpUseRecovery(false);
+                  if (meshNode) {
+                    setPinPrompt({
+                      label,
+                      meshNode,
+                      meshTargetId: meshNode.targets[0]?.id,
+                      meshDest: "window",
+                    });
+                  } else if (addr) {
+                    setPinPrompt({ label, addr });
+                  }
+                }}
+                onControlTarget={(hostId, targetId, action) => {
+                  if (action === "start") {
+                    const foundHost = hosts.find((h) => h.host_id === hostId);
+                    const found = foundHost?.targets.find((tg) => tg.id === targetId);
+                    if (foundHost && found) {
+                      startTargetIfNeeded(foundHost, found);
+                      return;
+                    }
+                  }
+                  void remoteApi
+                    .controlRemoteTarget(hostId, targetId, action)
+                    .then(refreshHosts)
+                    .catch((e) => {
+                      showToast(localizeRemoteError(e, t));
+                      void refreshHosts();
+                    });
+                }}
+                onRefreshHostTargets={(hostId) => {
+                  void remoteApi
+                    .refreshHostTargets(hostId)
+                    .then(refreshHosts)
+                    .catch((e) => {
+                      showToast(localizeRemoteError(e, t));
+                      void refreshHosts();
+                    });
+                }}
+                onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
+                onHostPowerActionSent={handleHostPowerActionSent}
+                outgoingConnectedCount={outgoingConnectedCount}
+                onDisconnectAllHosts={handleDisconnectAllHosts}
+                deviceMetaMap={deviceMetaMap}
+                onSetDeviceRemark={setDeviceRemark}
+                onRemoveCloudDevice={(deviceId, lanAddrs, displayName) =>
+                  handleRemoveCloudDevice(deviceId, lanAddrs, displayName, "hosts.deviceRemovedToast")
+                }
+                onRemoveBookmark={(hostId, addr, label) => {
+                  void remoteApi
+                    .removeSavedBookmark(hostId, addr)
+                    .then((next) => {
+                      applyBookmarks(next);
+                      showToast(t("hosts.deviceRemovedToast", { name: label }));
+                    })
+                    .catch((e) => showToast(localizeRemoteError(e, t)));
+                }}
+                onUpdateHostEndpoints={handleUpdateHostEndpoints}
+                onReconnectWithEndpoint={(devId, payload) =>
+                  handleReconnectWithEndpoint(devId, payload)
+                }
+                onShowToast={showToast}
+                hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
+                onOpenWirelessSecondDisplay={(preferredHostId) =>
+                  handleOpenWirelessSecondDisplay(preferredHostId)
+                }
+                onOpenPortMapping={
+                  portMappingPluginEnabled
+                    ? (devId, opts) => handleOpenPortMapping(devId, undefined, opts)
+                    : undefined
+                }
+                portMappingActiveCountByDevice={
+                  portMappingPluginEnabled ? portMappingActiveCountByDevice : undefined
+                }
+                portMappingTotalActiveCount={
+                  portMappingPluginEnabled ? portMappingTotalActiveCount : 0
+                }
+                onOpenFolderMapping={
+                  folderMappingPluginEnabled ? (devId) => handleOpenFolderMapping(devId) : undefined
+                }
+                folderMappingRuleCountByDevice={
+                  folderMappingPluginEnabled ? folderMappingRuleCountByDevice : undefined
+                }
+                sshFallbackByDevice={sshFallbackByDevice}
+                onOpenSshFallbackConfig={
+                  terminalPluginEnabled
+                    ? (dev) =>
+                        setSshFallbackModalTarget({
+                          deviceId: dev.deviceId,
+                          displayName: dev.displayName,
+                          defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
+                        })
+                    : undefined
+                }
+                onOpenSshFallbackTerminal={
+                  terminalPluginEnabled
+                    ? (dev) => {
+                        const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
+                        setSshTerminalContext({
+                          deviceId: dev.deviceId,
+                          displayName: dev.displayName,
+                          osPlatform: dev.osPlatform,
+                          mode: "ssh_fallback",
+                          meshNode: matchedNode,
+                        });
+                        setActiveSection("terminal");
+                      }
+                    : undefined
+                }
+                onWakeSuccess={handleWolWakeSuccess}
+                backHandlerRef={dashboardBackHandlerRef}
+                agentOnlyModeEnabled={Boolean(agentHostStatus?.agent_only_mode_enabled)}
+                onOpenSecuritySettings={() => openSettings("security")}
+              />
+            )}
 
-        {activeSection === "wall" && screenWallPluginEnabled && renderScreenWallView()}
+            {activeSection === "assist" && renderMobileAssistView()}
 
-        {(activeSection === "transfer" ||
-          (activeSection === "apps" && appLauncherPluginEnabled)) &&
-          renderTransferTools()}
+            {activeSection === "wall" && screenWallPluginEnabled && renderScreenWallView()}
 
-        {activeSection === "plugins" && renderPluginCenterView()}
+            {(activeSection === "transfer" ||
+              (activeSection === "apps" && appLauncherPluginEnabled)) &&
+              renderTransferTools()}
 
-        {activeSection === "settings" && renderSettingsView()}
+            {activeSection === "plugins" && renderPluginCenterView()}
+
+            {activeSection === "settings" && renderSettingsView()}
+          </div>
+        )}
 
         {/* Floating In-App Mini-Window (小窗模式 PiP) when browsing other tabs */}
         {miniPipOpen && activeSection !== "stage" && activeHost && activeTarget && (
@@ -29081,81 +29195,20 @@ export default function App() {
           </div>
         )}
 
-        {/* Mobile 5-Slot Bottom Tab Bar: 设备 | 应用 | 扫网连 | 文件 | 我的 (`多控` replaced by `应用`) */}
-        <nav className="kr-mobile-tabs ku-mobile-tabs" aria-label={t("desk.mobileHeading")}>
-          <Button variant="ghost" size="sm"
-            type="button"
-            data-page="devices"
-            aria-current={activeSection === "devices" ? "page" : undefined}
-            className={`kr-mobile-tab-btn ${activeSection === "devices" ? "active" : ""}`}
-            onClick={() => setActiveSection("devices")}
-          >
-            <MonitorIcon size={19} />
-            <span>{t("mobile.tabDevices")}</span>
-          </Button>
-          <PluginActionSlot
-            slot="nav.workspace.mobile_tab"
-            variant="mobile-tab"
-            group="before_assist"
-            ctx={{
-              t,
-              activeSection,
-              hostsCount: hosts.length,
-              onOpenWorkspaceSection: (section) => setActiveSection(section),
-            }}
-          />
-          <Button variant="ghost" size="sm"
-            type="button"
-            data-page="assist"
-            aria-current={activeSection === "assist" ? "page" : undefined}
-            className={`kr-fab-wrap ${activeSection === "assist" ? "active" : ""}`}
-            onClick={() => setActiveSection("assist")}
-          >
-            <span className="kr-fab-circle">
-              <RemoteAssistPlusIcon size={21} />
-            </span>
-            <span>{t("mobile.tabAssist")}</span>
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            type="button"
-            data-page="transfer"
-            aria-current={activeSection === "transfer" ? "page" : undefined}
-            className={`kr-mobile-tab-btn ${activeSection === "transfer" ? "active" : ""}`}
-            onClick={() => setActiveSection("transfer")}
-          >
-            <FolderOpen className="size-[19px]" />
-            <span>{t("mobile.tabTools")}</span>
-          </Button>
-          <PluginActionSlot
-            slot="nav.workspace.mobile_tab"
-            variant="mobile-tab"
-            group="after_assist"
-            ctx={{
-              t,
-              activeSection,
-              hostsCount: hosts.length,
-              onOpenWorkspaceSection: (section) => setActiveSection(section),
-            }}
-          />
-          <Button variant="ghost" size="sm"
-            type="button"
-            data-page="settings"
-            aria-current={activeSection === "settings" || activeSection === "plugins" ? "page" : undefined}
-            className={`kr-mobile-tab-btn ${activeSection === "settings" || activeSection === "plugins" ? "active" : ""}`}
-            onClick={() => {
-              if (activeSection === "settings") {
-                settingsResetRootRef.current?.();
-              } else {
-                openSettings();
-              }
-            }}
-          >
-            <UserAvatarIcon size={19} />
-            <span>{t("mobile.tabMe")}</span>
-          </Button>
-        </nav>
+        {/* Mobile Adaptive Bottom Tab Bar: centered [+] FAB on odd symmetric (5-tab) layouts, uniform Vega peer tab on 4-tab / even layouts */}
+        <MobileWorkspaceTabBar
+          t={t}
+          activeSection={activeSection}
+          hostsCount={hosts.length}
+          onSelectSection={(sec) => setActiveSection(sec)}
+          onSelectSettingsTab={() => {
+            if (activeSection === "settings") {
+              settingsResetRootRef.current?.();
+            } else {
+              openSettings();
+            }
+          }}
+        />
       </div>
 
       {sharedModals}

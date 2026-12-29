@@ -4,20 +4,26 @@ import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescript
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { markerForDevice } from "../utils/deviceMarker";
-import { DeviceBadge } from "./DeviceGlyph";
+import { DeviceBadge, DeviceGlyph } from "./DeviceGlyph";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { remoteApi } from "../api/remote";
 import { FirstConnection, HostForm, WorkspaceHeader, WorkspaceRail } from "./WorkspaceChrome";
 import {
+  isAppleShortcutPlatform,
+  isEditableKeyboardTarget,
   loadWorkspaceRailCollapsed,
   saveWorkspaceRailCollapsed,
+  selectCollapsedRailQuickDevices,
+  shouldToggleWorkspaceRailOnKeydown,
 } from "../utils/workspaceSidebarState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { ChevronRight, FolderOpen, Lock, MonitorUp, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ChevronRight, FolderOpen, Lock, MonitorUp, Plus, Search, ShieldAlert, Star, Trash2, X } from "lucide-react";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -54,7 +60,7 @@ import {
   useCustomDeviceGroups,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
-import { GroupFolderIcon, KukuLogo } from "./Icons";
+import { GroupFolderIcon, KukuLogo, KukuVmLogo } from "./Icons";
 import {
   inferEndpointScope,
   isLanEndpointAddr,
@@ -1443,7 +1449,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
     loadWorkspaceRailCollapsed()
   );
+  const [railFlyoutOpen, setRailFlyoutOpen] = useState(false);
   const toggleRailCollapsed = useCallback(() => {
+    setRailFlyoutOpen(false);
     setRailCollapsed((prev) => {
       const next = !prev;
       saveWorkspaceRailCollapsed(next);
@@ -1451,6 +1459,338 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     });
   }, []);
   const effectiveWallFullscreen = Boolean(wallFullscreen && activeSection === "wall");
+
+  useEffect(() => {
+    const isMac = isAppleShortcutPlatform();
+    const onKeyDown = (e: KeyboardEvent) => {
+      const hasOpenDialog = Boolean(
+        document.querySelector('[role="dialog"], [role="alertdialog"]')
+      );
+      if (
+        !shouldToggleWorkspaceRailOnKeydown({
+          key: e.key,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          repeat: e.repeat,
+          defaultPrevented: e.defaultPrevented,
+          isComposing: e.isComposing,
+          isMac,
+          wallFullscreen: effectiveWallFullscreen,
+          hasOpenDialog,
+          isEditableTarget: isEditableKeyboardTarget(e.target),
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      toggleRailCollapsed();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [effectiveWallFullscreen, toggleRailCollapsed]);
+
+  const prioritizedCollapsedDevices = useMemo(() => {
+    const visibleActive = emulatorSupportEnabled
+      ? sidebarItems
+      : sidebarItems.filter((item) => item.group !== "vm");
+    return sortDevicesByPriority(
+      [...visibleActive, ...bookmarkItems],
+      sidebarItemSortMeta
+    );
+  }, [emulatorSupportEnabled, sidebarItems, bookmarkItems]);
+
+  const {
+    pinned: collapsedPinnedDevices,
+    totalCount: collapsedTotalDevices,
+  } = useMemo(
+    () => selectCollapsedRailQuickDevices(prioritizedCollapsedDevices),
+    [prioritizedCollapsedDevices]
+  );
+
+  const flyoutFilteredDevices = useMemo(() => {
+    const visibleFiltered = emulatorSupportEnabled
+      ? filteredItems
+      : filteredItems.filter((item) => item.group !== "vm");
+    return sortDevicesByPriority(
+      [...visibleFiltered, ...filteredBookmarkItems],
+      sidebarItemSortMeta
+    );
+  }, [emulatorSupportEnabled, filteredItems, filteredBookmarkItems]);
+
+  const resolveWorkbenchItemMarker = (item: WorkbenchDeviceItem) =>
+    item.kind === "bookmark"
+      ? item.lanPeer
+        ? markerForDevice({ kind: "discovered", peer: item.lanPeer })
+        : "unknown"
+      : item.platformKind === "vm"
+      ? "vm"
+      : markerForDevice(item);
+
+  const selectWorkbenchItemFromRail = (item: WorkbenchDeviceItem) => {
+    setRailFlyoutOpen(false);
+    if (item.kind === "bookmark") {
+      onChangeSection("devices");
+      connectSavedBookmark(item.bookmark);
+      return;
+    }
+    onChangeSection("devices");
+    setPaneMode("device");
+    setSelectedItemKey(item.key);
+  };
+
+  const collapsedDevicesSlot = !agentOnlyModeEnabled ? (
+    <div className="ku-rail-mini-wrap">
+      <div className="mx-2.5 my-1.5 w-[calc(100%-20px)]">
+        <Separator />
+      </div>
+      <div className="ku-mini-dev-stack">
+        {cloudNodesLoading && collapsedTotalDevices === 0 ? (
+          <>
+            <Skeleton className="size-[38px] rounded-[10px]" />
+            <Skeleton className="size-[38px] rounded-[10px]" />
+          </>
+        ) : collapsedTotalDevices === 0 ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label={t("mobile.addDeviceBtn")}
+                className="ku-mini-dev-cell ku-mini-dev-empty"
+                onClick={onOpenAddModal}
+              >
+                <Plus className="size-4 text-muted-foreground" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right" sideOffset={10}>
+              {t("mobile.addDeviceBtn")}
+            </TooltipContent>
+          </Tooltip>
+        ) : (
+          <>
+            {collapsedPinnedDevices.map((item) => {
+              const isSelected =
+                item.kind !== "bookmark" &&
+                ((activeSection === "devices" &&
+                  paneMode === "device" &&
+                  selectedItem?.key === item.key) ||
+                  isTerminalFocus(item));
+              const isControlledSelf =
+                item.kind === "connected" && Boolean(item.controlledBySelf);
+              const marker = resolveWorkbenchItemMarker(item);
+              const statusLabel = isControlledSelf
+                ? t("proHome.statusOnline")
+                : item.kind === "cloud" && item.hostDisabled
+                ? t("proHome.statusNoHost")
+                : item.online
+                ? t("proHome.statusOnline")
+                : t("proHome.statusOffline");
+              const tipLabel = `${item.displayTitle} · ${statusLabel}`;
+              const disabled = item.kind === "bookmark" && connecting;
+              return (
+                <Tooltip key={`mini-${item.key}`}>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      data-rail-mini-dev={item.deviceId}
+                      aria-label={tipLabel}
+                      aria-current={isSelected ? "true" : undefined}
+                      className={`ku-mini-dev-cell${isSelected ? " is-selected" : ""}${
+                        !item.online ? " is-offline" : ""
+                      }`}
+                      onClick={() => selectWorkbenchItemFromRail(item)}
+                      onDoubleClick={() => {
+                        if (item.kind !== "bookmark") {
+                          handlePrimaryEnter(item, false);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setMgrRemarkModal({
+                          deviceId: item.deviceId,
+                          rawTitle: item.rawTitle,
+                          draft: item.remark ?? "",
+                        });
+                      }}
+                    >
+                      <DeviceGlyph marker={marker} size={18} />
+                      {item.favorite && (
+                        <span className="ku-mini-fav-dot" aria-hidden="true">
+                          <Star className="size-2.5 fill-current" />
+                        </span>
+                      )}
+                      <span
+                        className={`ku-mini-status-dot ${
+                          isControlledSelf
+                            ? "controlled"
+                            : item.online
+                            ? "online"
+                            : "offline"
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right" sideOffset={10}>
+                    {tipLabel}
+                  </TooltipContent>
+                </Tooltip>
+              );
+            })}
+            <Popover open={railFlyoutOpen} onOpenChange={setRailFlyoutOpen}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      data-rail-flyout-trigger=""
+                      aria-label={t("desk.openDeviceFlyout", {
+                        count: collapsedTotalDevices,
+                      })}
+                      aria-expanded={railFlyoutOpen}
+                      className={`ku-mini-dev-cell ku-mini-dev-more${
+                        railFlyoutOpen ? " is-selected" : ""
+                      }`}
+                    >
+                      <Search className="size-4" />
+                      <span className="ku-rail-count-dot" aria-hidden="true">
+                        {collapsedTotalDevices}
+                      </span>
+                    </button>
+                  </PopoverTrigger>
+                </TooltipTrigger>
+                <TooltipContent side="right" sideOffset={10}>
+                  {t("desk.openDeviceFlyout", { count: collapsedTotalDevices })}
+                </TooltipContent>
+              </Tooltip>
+              <PopoverContent
+                side="right"
+                align="start"
+                sideOffset={10}
+                className="ku-dev-flyout w-64 p-2.5"
+              >
+                <div className="flex items-center justify-between gap-2 px-1 pb-1">
+                  <span className="truncate text-xs font-semibold text-foreground">
+                    {t("proHome.sectionMyDevices")} ({collapsedTotalDevices})
+                  </span>
+                  <div className="flex items-center gap-0.5">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      title={t("mobile.addDeviceBtn")}
+                      aria-label={t("mobile.addDeviceBtn")}
+                      onClick={() => {
+                        setRailFlyoutOpen(false);
+                        onOpenAddModal();
+                      }}
+                    >
+                      <Plus className="size-3.5" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={t("common.close")}
+                      onClick={() => setRailFlyoutOpen(false)}
+                    >
+                      <X className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    type="text"
+                    role="searchbox"
+                    className="h-8 bg-background pr-7 pl-8 text-xs md:text-xs"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    aria-label={t("proHome.sidebarSearch")}
+                    placeholder={t("proHome.sidebarSearch")}
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      aria-label={t("common.close")}
+                      className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                      onClick={() => setSearchQuery("")}
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </div>
+                <div className="kr-scroll mt-1.5 flex max-h-72 flex-col gap-0.5 overflow-y-auto pr-0.5">
+                  {flyoutFilteredDevices.length === 0 ? (
+                    <p
+                      role="status"
+                      className="px-2 py-4 text-center text-xs text-muted-foreground"
+                    >
+                      {t("desk.noMatches")}
+                    </p>
+                  ) : (
+                    flyoutFilteredDevices.map((item) => {
+                      const isSelected =
+                        item.kind !== "bookmark" &&
+                        ((activeSection === "devices" &&
+                          paneMode === "device" &&
+                          selectedItem?.key === item.key) ||
+                          isTerminalFocus(item));
+                      const marker = resolveWorkbenchItemMarker(item);
+                      return (
+                        <button
+                          key={`flyout-${item.key}`}
+                          type="button"
+                          disabled={item.kind === "bookmark" && connecting}
+                          aria-current={isSelected ? "true" : undefined}
+                          className={`ku-flyout-dev-row${isSelected ? " is-selected" : ""}${
+                            !item.online ? " opacity-75" : ""
+                          }`}
+                          onClick={() => selectWorkbenchItemFromRail(item)}
+                          onDoubleClick={() => {
+                            if (item.kind !== "bookmark") {
+                              setRailFlyoutOpen(false);
+                              handlePrimaryEnter(item, false);
+                            }
+                          }}
+                        >
+                          <DeviceBadge marker={marker} size={28} />
+                          <span className="min-w-0 flex-1 text-left">
+                            <span className="flex items-center gap-1 truncate text-xs font-medium text-foreground">
+                              <span className="truncate">{item.displayTitle}</span>
+                              {item.favorite && (
+                                <span className="ku-fav-star shrink-0 text-[10px]" aria-hidden="true">★</span>
+                              )}
+                            </span>
+                            <span className="flex items-center gap-1.5 truncate text-[11px] text-muted-foreground">
+                              <span
+                                className={`kr-pro-state-dot ${
+                                  item.online ? "online" : "offline"
+                                }`}
+                              />
+                              <span className="truncate">
+                                {item.kind === "bookmark"
+                                  ? item.addressLabel
+                                  : item.online
+                                  ? t("proHome.statusOnline")
+                                  : t("proHome.statusOffline")}
+                              </span>
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </PopoverContent>
+            </Popover>
+          </>
+        )}
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div
@@ -1474,7 +1814,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         pane={paneMode}
         setPane={setPaneMode}
         userTitle={userTitle}
-        collapsed={railCollapsed || effectiveWallFullscreen}
+        collapsed={railCollapsed}
+        wallFullscreen={effectiveWallFullscreen}
+        collapsedDevicesSlot={collapsedDevicesSlot}
         onJumpToReceive={() => {
           onChangeSection("devices");
           setConnectionSide("receive");
@@ -2874,6 +3216,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                   alt={app.label}
                                   style={{ width: 38, height: 38, borderRadius: 9 }}
                                 />
+                              ) : selectedItem.platformKind === "vm" ? (
+                                <KukuVmLogo size={38} />
                               ) : (
                                 <KukuLogo size={38} />
                               )}

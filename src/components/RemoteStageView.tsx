@@ -85,7 +85,7 @@ import {
   type StageViewportMetrics,
   type StageViewportState,
 } from "../utils/stageViewportEngine";
-import { KukuLogo, OfflineScreenArt } from "./Icons";
+import { KukuLogo, KukuVmLogo, OfflineScreenArt } from "./Icons";
 import {
   createSignalBarsStabilityState,
   stabilizeSignalBars,
@@ -6838,7 +6838,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     <div className="kr-stage-placeholder ku-stage-wait">
                       <Card className="ku-stage-status">
                         <div className="flex min-w-0 items-center gap-3">
-                          {isStopped ? <OfflineScreenArt size={38} /> : <KukuLogo size={38} />}
+                          {isStopped ? (
+                            <OfflineScreenArt size={38} />
+                          ) : activeTarget.capabilities.node_kind === "kuku_vm_instance" ? (
+                            <KukuVmLogo size={38} />
+                          ) : (
+                            <KukuLogo size={38} />
+                          )}
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-base font-semibold" title={activeTarget.name}>{activeTarget.name}</div>
                             <div className="truncate text-xs text-muted-foreground" title={activeHost.host_name}>

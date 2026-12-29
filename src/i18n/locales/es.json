@@ -363,7 +363,10 @@
     "searchKwAccountCloudSync": "preferencias nube sincronizar cifrado E2EE copia seguridad prefs cloud sync",
     "searchKwAccountOAuth": "contraseña OAuth OIDC terceros inicio sesión vincular Google GitHub Apple password",
     "hideSidebarBtn": "Ocultar barra lateral",
-    "showSidebarBtn": "Mostrar barra lateral"
+    "showSidebarBtn": "Mostrar barra lateral",
+    "collapseRailBtn": "Contraer a barra de iconos",
+    "expandRailBtn": "Expandir barra lateral",
+    "openDeviceFlyout": "Todos los dispositivos ({count}) · Buscar"
   },
   "app": {
     "brand": "KuKu Remote",
@@ -746,6 +749,8 @@
     "vmGuardViewOnlyBtn": "Solo ver (mantener apagada)",
     "bgKeepaliveHint": "En espera · reanudación al instante",
     "tapToControl": "Controlar",
+    "swipeTransferAction": "Archivos",
+    "swipeTransferOfflineHint": "Dispositivo desconectado o acceso remoto pausado",
     "manageAction": "Gestionar",
     "deleteAction": "Eliminar",
     "deleteDeviceBtn": "Eliminar equipo",
@@ -925,7 +930,7 @@
     "proHostDisplayResCurrent": "Actual {w}×{h}",
     "proHostDisplayResAppliedToast": "Resolución cambiada a {res}",
     "proHostDisplayResRestoredToast": "Resolución nativa restaurada ({res})",
-    "proHudStatsToggle": "Ver FPS en barra",
+    "proHudStatsToggle": "FPS y red en barra",
     "proSectionInput": "Puntero y entrada",
     "proGameMouseLock": "Bloqueo FPS",
     "proViewOnly": "Solo ver",

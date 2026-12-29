@@ -1252,6 +1252,20 @@ fn is_resolve_mesh_peer_not_found_error(err: &str) -> bool {
         || err.contains("未找到")
 }
 
+fn should_skip_self_hosted_lan_fallback(
+    cfg_connection_mode: Option<&str>,
+    active_route_mode: kuku_remote::p2p_config::ConnectionRouteMode,
+    network_profile_force_relay_only: bool,
+    device_route_override: Option<kuku_remote::p2p_config::ConnectionRouteMode>,
+) -> bool {
+    cfg_connection_mode
+        .map(str::trim)
+        .is_some_and(|m| m.eq_ignore_ascii_case("relay_only"))
+        || active_route_mode == kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay
+        || network_profile_force_relay_only
+        || device_route_override == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)
+}
+
 async fn connect_private_cloud_peer_id_attempt(
     raw_trimmed: &str,
     is_host_id: bool,
@@ -1501,7 +1515,17 @@ async fn connect_private_cloud_peer_id_attempt(
                 || err.contains("AUTH_HOST_KEY_MISMATCH")
                 || err.contains("self_connection_forbidden")
                 || err.contains("circular_control_forbidden");
-            if !stop_now {
+            let skip_lan_fallback = should_skip_self_hosted_lan_fallback(
+                cfg.connection_mode.as_deref(),
+                kuku_remote::p2p_config::active_connection_route_mode(),
+                kuku_remote::active_network_profile().force_relay_only,
+                state.device_route_override(raw_trimmed).or_else(|| {
+                    (!clean_code.is_empty() && clean_code != raw_trimmed)
+                        .then(|| state.device_route_override(clean_code))
+                        .flatten()
+                }),
+            );
+            if !stop_now && !skip_lan_fallback {
                 match try_direct_lan_peer_connect_by_code(
                     raw_trimmed,
                     clean_code,
@@ -4554,7 +4578,11 @@ async fn reconnect_host_via_relay_inner(
                 if let Some(ref mut p) = pin_opt {
                     kuku_remote::zeroize_string(p);
                 }
-                record_silent_upgrade_failure(&state, &client.host_id);
+                record_initial_relay_fallback_backoff(
+                    &state,
+                    &client.host_id,
+                    kuku_remote::cloud::has_recent_direct_p2p_hint(&client.host_id),
+                );
                 if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
                     &state,
                     &app,
@@ -4796,7 +4824,11 @@ async fn reconnect_host_via_relay_inner(
                     if let Some(ref mut p) = pin_opt {
                         kuku_remote::zeroize_string(p);
                     }
-                    record_silent_upgrade_failure(&state, &client.host_id);
+                    record_initial_relay_fallback_backoff(
+                        &state,
+                        &client.host_id,
+                        kuku_remote::cloud::has_recent_direct_p2p_hint(&client.host_id),
+                    );
                     if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
                         &state,
                         &app,
@@ -17781,5 +17813,62 @@ mod cross_window_stage_pointer_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn should_skip_self_hosted_lan_fallback_respects_all_force_relay_sources() {
+        use kuku_remote::p2p_config::ConnectionRouteMode;
+
+        // Default auto + P2P-first allows LAN fallback.
+        assert!(!should_skip_self_hosted_lan_fallback(
+            None,
+            ConnectionRouteMode::P2pFirst,
+            false,
+            None,
+        ));
+        assert!(!should_skip_self_hosted_lan_fallback(
+            Some("auto"),
+            ConnectionRouteMode::P2pFirst,
+            false,
+            Some(ConnectionRouteMode::P2pFirst),
+        ));
+
+        // 1. Self-hosted node configured as `relay_only` skips LAN fallback.
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("relay_only"),
+            ConnectionRouteMode::P2pFirst,
+            false,
+            None,
+        ));
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("  RELAY_ONLY "),
+            ConnectionRouteMode::P2pFirst,
+            false,
+            None,
+        ));
+
+        // 2. Global `ConnectionRouteMode::ForceRelay` skips LAN fallback.
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("auto"),
+            ConnectionRouteMode::ForceRelay,
+            false,
+            None,
+        ));
+
+        // 3. Active network profile `force_relay_only` skips LAN fallback.
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("auto"),
+            ConnectionRouteMode::P2pFirst,
+            true,
+            None,
+        ));
+
+        // 4. Per-device `ForceRelay` override skips LAN fallback.
+        assert!(should_skip_self_hosted_lan_fallback(
+            Some("auto"),
+            ConnectionRouteMode::P2pFirst,
+            false,
+            Some(ConnectionRouteMode::ForceRelay),
+        ));
     }
 }

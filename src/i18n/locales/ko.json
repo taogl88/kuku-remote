@@ -363,7 +363,10 @@
     "searchKwAccountCloudSync": "설정 클라우드 동기화 암호화 E2EE 백업 prefs cloud sync",
     "searchKwAccountOAuth": "비밀번호 OAuth OIDC 소셜 로그인 연동 Google GitHub Apple password",
     "hideSidebarBtn": "사이드바 숨기기",
-    "showSidebarBtn": "사이드바 표시"
+    "showSidebarBtn": "사이드바 표시",
+    "collapseRailBtn": "아이콘 레일로 접기",
+    "expandRailBtn": "사이드바 펼치기",
+    "openDeviceFlyout": "모든 기기 ({count}) · 검색"
   },
   "app": {
     "brand": "KuKu Remote",
@@ -746,6 +749,8 @@
     "vmGuardViewOnlyBtn": "보기만 (전원 꺼짐 유지)",
     "bgKeepaliveHint": "백그라운드 대기 · 즉시 복원",
     "tapToControl": "제어",
+    "swipeTransferAction": "파일",
+    "swipeTransferOfflineHint": "기기가 오프라인이거나 원격 대기가 꺼져 있습니다",
     "manageAction": "관리",
     "deleteAction": "삭제",
     "deleteDeviceBtn": "기기 삭제",
@@ -925,7 +930,7 @@
     "proHostDisplayResCurrent": "현재 {w}×{h}",
     "proHostDisplayResAppliedToast": "호스트 디스플레이를 {res}(으)로 전환했습니다",
     "proHostDisplayResRestoredToast": "호스트 기본 해상도({res})로 복원했습니다",
-    "proHudStatsToggle": "바에 FPS 표시",
+    "proHudStatsToggle": "바에 FPS·속도 표시",
     "proSectionInput": "포인터 및 입력",
     "proGameMouseLock": "FPS 마우스 잠금",
     "proViewOnly": "보기 전용 모드",

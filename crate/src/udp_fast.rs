@@ -931,13 +931,14 @@ impl PartialUdpFrame {
 
     fn collect_tail_or_retry_nacks(&mut self, retry_delay: Duration, now: Instant) -> Vec<u16> {
         let mut out = Vec::new();
+        let max_attempts = if self.chunks.len() >= 48 { 3u8 } else { 2u8 };
         for idx in 0..self.chunks.len() {
             if self.chunks[idx].is_some() {
                 continue;
             }
             let due = match self.nack_count[idx] {
                 0 => true,
-                1 => self.last_nack_at[idx]
+                n if n < max_attempts => self.last_nack_at[idx]
                     .is_some_and(|prev| now.saturating_duration_since(prev) >= retry_delay),
                 _ => false,
             };
@@ -1556,9 +1557,11 @@ impl UdpVideoReassembler {
     }
 }
 
-const RTX_FRAME_RING_CAP: usize = 32;
-const RTX_MAX_AGE: Duration = Duration::from_millis(650);
+const RTX_FRAME_RING_CAP: usize = 64;
+const RTX_MAX_AGE: Duration = Duration::from_millis(1_200);
+const RTX_PINNED_LARGE_FRAME_MIN_CHUNKS: u16 = 48;
 
+#[derive(Clone)]
 struct CachedSentVideoFrame {
     frame_seq: u32,
     frag_total: u16,
@@ -1566,11 +1569,13 @@ struct CachedSentVideoFrame {
     payload: Arc<[u8]>,
 }
 
-/// Zero-fragment-clone 32-frame sent ring + token-bucket RTX bandwidth cap (`rtx_cap_bps`) and
-/// 650ms late-packet rejection guard. Stores 1 `Arc<[u8]>` per frame instead of 80+ fragment `Vec`s,
-/// slicing out individual 1180-byte chunks lazily only when a NACK actually arrives!
+/// Zero-fragment-clone 64-frame sent ring + dedicated pinned large-IDR slot + token-bucket RTX
+/// bandwidth cap (`rtx_cap_bps`) and 1200ms late-packet rejection guard (`fb_94ee07d0`). Stores
+/// 1 `Arc<[u8]>` per frame instead of 80+ fragment `Vec`s, slicing out individual chunks lazily
+/// only when a NACK actually arrives!
 struct UdpRtxSentCache {
     ring: std::collections::VecDeque<CachedSentVideoFrame>,
+    last_large_frame: Option<CachedSentVideoFrame>,
     cap_bytes_per_sec: f64,
     tokens_bytes: f64,
     last_refill: Instant,
@@ -1582,6 +1587,7 @@ impl UdpRtxSentCache {
     fn new(now: Instant) -> Self {
         Self {
             ring: std::collections::VecDeque::with_capacity(RTX_FRAME_RING_CAP),
+            last_large_frame: None,
             cap_bytes_per_sec: 512.0 * 1024.0,
             tokens_bytes: 256.0 * 1024.0,
             last_refill: now,
@@ -1615,15 +1621,19 @@ impl UdpRtxSentCache {
         if total_chunks == 0 || total_chunks > effective_cap {
             return;
         }
-        if self.ring.len() >= RTX_FRAME_RING_CAP {
-            self.ring.pop_front();
-        }
-        self.ring.push_back(CachedSentVideoFrame {
+        let entry = CachedSentVideoFrame {
             frame_seq,
             frag_total: total_chunks as u16,
             sent_at: now,
             payload: encoded_frame,
-        });
+        };
+        if entry.frag_total >= RTX_PINNED_LARGE_FRAME_MIN_CHUNKS {
+            self.last_large_frame = Some(entry.clone());
+        }
+        if self.ring.len() >= RTX_FRAME_RING_CAP {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(entry);
     }
 
     fn fetch_for_rtx(&mut self, frame_seq: u32, frag_idx: u16, now: Instant) -> Option<Vec<u8>> {
@@ -1632,7 +1642,16 @@ impl UdpRtxSentCache {
         let max_burst = (self.cap_bytes_per_sec * 0.75).max(128.0 * 1024.0);
         self.tokens_bytes = (self.tokens_bytes + elapsed * self.cap_bytes_per_sec).min(max_burst);
 
-        let found = self.ring.iter().rev().find(|c| c.frame_seq == frame_seq)?;
+        let found = self
+            .ring
+            .iter()
+            .rev()
+            .find(|c| c.frame_seq == frame_seq)
+            .or_else(|| {
+                self.last_large_frame
+                    .as_ref()
+                    .filter(|c| c.frame_seq == frame_seq)
+            })?;
         if frag_idx >= found.frag_total {
             return None;
         }
@@ -3013,6 +3032,30 @@ impl HostUdpMux {
             return smux.select_outbound_socket(dst, preferred_v4_ifindex);
         }
         (0, 0, self.socket_for_peer(dst))
+    }
+
+    /// Selects the exact reply socket for `UDP_PKT_PROBE_ACK` and `UDP_PKT_VIDEO_RTX`, honoring
+    /// `birthday_peer_sockets` first so symmetric/5G NAT birthday-punched sessions reply from the
+    /// exact punched pinhole port instead of the main `17582` listener (`fb_94ee07d0`).
+    fn select_reply_socket(
+        &self,
+        peer: SocketAddr,
+        preferred_v4_ifindex: Option<u32>,
+        rx_sock: &Arc<UdpSocket>,
+    ) -> Arc<UdpSocket> {
+        if let Some(birthday_sock) = self
+            .birthday_peer_sockets
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&peer).cloned())
+        {
+            return birthday_sock;
+        }
+        if self.is_wildcard_listener {
+            self.select_tx_socket_with_meta(peer, preferred_v4_ifindex).2
+        } else {
+            Arc::clone(rx_sock)
+        }
     }
 
     async fn send_session_datagram(
@@ -4535,12 +4578,8 @@ impl HostUdpMux {
                     .cipher
                     .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, ack_plain)
                 {
-                    let reply_sock = if self.is_wildcard_listener {
-                        self.select_tx_socket_with_meta(peer, slot.preferred_v4_ifindex())
-                            .2
-                    } else {
-                        Arc::clone(rx_sock)
-                    };
+                    let reply_sock =
+                        self.select_reply_socket(peer, slot.preferred_v4_ifindex(), rx_sock);
                     if reply_sock.try_send_to(&ack, peer).is_err() {
                         let _ = reply_sock.send_to(&ack, peer).await;
                     }
@@ -4572,12 +4611,8 @@ impl HostUdpMux {
                                 }
                         }
                     }
-                    let reply_sock = if self.is_wildcard_listener {
-                        self.select_tx_socket_with_meta(peer, slot.preferred_v4_ifindex())
-                            .2
-                    } else {
-                        Arc::clone(rx_sock)
-                    };
+                    let reply_sock =
+                        self.select_reply_socket(peer, slot.preferred_v4_ifindex(), rx_sock);
                     for dgram in rtx_pkts {
                         if reply_sock.try_send_to(&dgram, peer).is_err() {
                             let _ = reply_sock.send_to(&dgram, peer).await;
@@ -5073,7 +5108,7 @@ mod tests {
         assert!(final_out.rtx_recovered);
         assert_eq!(final_out.completed_frame.unwrap(), orig_frame);
 
-        // WAN RTT NACK (150ms <= 650ms) succeeds, whereas stale NACK (> 650ms) is rejected!
+        // WAN RTT NACK (150ms <= 1200ms) succeeds, whereas stale NACK (> 1200ms) is rejected!
         assert!(
             rtx_cache
                 .fetch_for_rtx(12, 0, now + Duration::from_millis(150))
@@ -5081,7 +5116,7 @@ mod tests {
         );
         assert!(
             rtx_cache
-                .fetch_for_rtx(12, 2, now + Duration::from_millis(700))
+                .fetch_for_rtx(12, 2, now + Duration::from_millis(1_250))
                 .is_none()
         );
         assert_eq!(rtx_cache.late_rejected_count, 1);
@@ -6713,5 +6748,114 @@ mod tests {
                 assert_eq!(out.completed_frame.unwrap().len(), 160 * 16);
             }
         }
+    }
+
+    #[test]
+    fn rtx_cache_pins_large_idr_across_64_p_frames_up_to_1200ms() {
+        // Regression for fb_94ee07d0: at 60fps on WAN/5G, 64+ small trailing P-frames arrive
+        // within ~1s while the client is still NACK-recovering a 160-frag 2K IDR; the host
+        // RTX cache must keep the large IDR pinned up to RTX_MAX_AGE (1200ms) and reject past it.
+        let t0 = Instant::now();
+        let mut cache = UdpRtxSentCache::new(t0);
+        let idr = vec![0x5Au8; 160 * MAX_UDP_VIDEO_CHUNK];
+        cache.record_sent_frame(100, Arc::from(idr.as_slice()), t0);
+
+        for seq in 101..=180u32 {
+            let p_frame = vec![0x11u8; MAX_UDP_VIDEO_CHUNK];
+            let ts = t0 + Duration::from_millis(u64::from(seq - 100) * 12);
+            cache.record_sent_frame(seq, Arc::from(p_frame.as_slice()), ts);
+        }
+
+        // At t+1050ms after 80 small P-frames (exceeding ring cap 64), the pinned IDR still serves RTX!
+        let rtx_ok = cache.fetch_for_rtx(100, 159, t0 + Duration::from_millis(1_050));
+        assert!(
+            rtx_ok.is_some(),
+            "pinned large IDR must still answer NACKs after 80 small P-frames within 1200ms"
+        );
+        // Past 1200ms (`RTX_MAX_AGE`), late NACKs are cleanly rejected.
+        let rtx_late = cache.fetch_for_rtx(100, 159, t0 + Duration::from_millis(1_250));
+        assert!(rtx_late.is_none());
+        assert_eq!(cache.late_rejected_count, 1);
+    }
+
+    #[tokio::test]
+    async fn birthday_peer_socket_receives_probe_ack_and_video_rtx_on_same_nat_pinhole_port() {
+        // Regression for fb_94ee07d0 live 5G test: on wildcard HostUdpMux with birthday-punched
+        // symmetric NAT (`punch_ready=12 prflx=true`), both `UDP_PKT_PROBE_ACK` and
+        // `UDP_PKT_VIDEO_RTX` MUST transmit from the registered `birthday_peer_sockets` socket
+        // (same source port as `UDP_PKT_VIDEO_FRAG`), never from the main listener port!
+        let mux = HostUdpMux::bind_matching(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+            .expect("bind wildcard HostUdpMux");
+        let main_port = mux.local_port;
+        let birthday_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let birthday_addr = birthday_sock.local_addr().unwrap();
+        assert_ne!(birthday_addr.port(), main_port);
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        mux.register_birthday_peer_socket(client_addr, Arc::clone(&birthday_sock));
+
+        let key = [0x42u8; 32];
+        let (handle, _inbound_rx) = mux.register_session(&key).unwrap();
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+
+        // 1) Send a probe via dispatch_authenticated_krp_udp -> PROBE_ACK must come from birthday_addr!
+        let mut probe_pkt = seal_client_probe(&client_cipher, 123_456).unwrap();
+        let probe_len = probe_pkt.len();
+        mux.dispatch_authenticated_krp_udp(
+            &mut probe_pkt,
+            probe_len,
+            client_addr,
+            &birthday_sock,
+            false,
+        )
+        .await;
+        let mut rx_buf = [0u8; 2048];
+        let (n1, from1) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+            .await
+            .expect("PROBE_ACK timeout")
+            .unwrap();
+        assert_eq!(
+            from1.port(),
+            birthday_addr.port(),
+            "PROBE_ACK must come from birthday NAT pinhole socket, not main listener port"
+        );
+        let (k1, _) = open_host_datagram(&client_cipher, &rx_buf[..n1]).unwrap();
+        assert_eq!(k1, UDP_PKT_PROBE_ACK);
+
+        // 2) Record a 2-fragment video frame and send a NACK -> VIDEO_RTX must come from birthday_addr!
+        let frame_bytes = vec![0x99u8; MAX_UDP_VIDEO_CHUNK + 128];
+        assert!(handle.try_send_video_frame(77, &frame_bytes).await);
+        // Drain the 2 initial video fragments sent via send_session_datagram
+        for _ in 0..2 {
+            let (_n, from_v) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+                .await
+                .expect("initial frag timeout")
+                .unwrap();
+            assert_eq!(from_v.port(), birthday_addr.port());
+        }
+
+        let mut nack_pkt = seal_client_video_nack(&client_cipher, 77, &[1]).unwrap();
+        let nack_len = nack_pkt.len();
+        mux.dispatch_authenticated_krp_udp(
+            &mut nack_pkt,
+            nack_len,
+            client_addr,
+            &birthday_sock,
+            false,
+        )
+        .await;
+        let (n2, from2) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx_buf))
+            .await
+            .expect("VIDEO_RTX timeout")
+            .unwrap();
+        assert_eq!(
+            from2.port(),
+            birthday_addr.port(),
+            "VIDEO_RTX must come from birthday NAT pinhole socket, not main listener port"
+        );
+        let (k2, _) = open_host_datagram(&client_cipher, &rx_buf[..n2]).unwrap();
+        assert_eq!(k2, UDP_PKT_VIDEO_RTX);
     }
 }

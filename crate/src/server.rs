@@ -8605,6 +8605,21 @@ async fn write_ws_frame_split_bounded<W: tokio::io::AsyncWrite + Unpin>(
     })?
 }
 
+/// Returns the inbound silence timeout for `serve_krp_ws_stream`.
+///
+/// Unpaired standby hosts parked on a self-hosted relay room (`on_paired.is_some()
+/// && !authenticated && pre_auth_started_at.is_none()`) wait up to 105s (> relay's 90s
+/// standby rotation) so they never self-kill at 35s and leave stale `CLOSE_WAIT` slots on
+/// older relays. Once paired/authenticated or on direct/ephemeral sockets, the strict 35s
+/// dead-peer timeout applies.
+fn standby_inbound_silence_timeout(is_unpaired_standby: bool) -> Duration {
+    if is_unpaired_standby {
+        Duration::from_secs(105)
+    } else {
+        Duration::from_secs(35)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_krp_ws_stream(
     raw_stream: WsStream,
@@ -10606,6 +10621,9 @@ async fn serve_krp_ws_stream(
             let plain_text_backing: String;
             let mut frame_is_full_aead = true;
             if matches!(raw_frame, WsFrame::Binary(_) | WsFrame::Text(_)) {
+                if !authenticated {
+                    pre_auth_started_at.get_or_insert_with(Instant::now);
+                }
                 if defer_relay_udp_bind {
                     defer_relay_udp_bind = false;
                     if udp_mux.is_none()
@@ -10631,10 +10649,14 @@ async fn serve_krp_ws_stream(
                     break;
                 }
                 WsFrame::Ping(p) => {
+                    last_inbound_at = Instant::now();
                     send_ctrl!(ServerCtrlOutbound::Pong(p));
                     continue;
                 }
-                WsFrame::Pong(_) => continue,
+                WsFrame::Pong(_) => {
+                    last_inbound_at = Instant::now();
+                    continue;
+                }
                 WsFrame::Binary(bin)
                     if rx_cipher.is_none()
                         && !authenticated
@@ -13869,14 +13891,21 @@ async fn serve_krp_ws_stream(
                     }
                     Ok(n) => {
                         last_inbound_at = Instant::now();
-                        if !authenticated {
+                        if !authenticated
+                            && (on_paired.is_none() || rx_buf.len().saturating_add(n) > 128)
+                        {
                             pre_auth_started_at.get_or_insert_with(Instant::now);
                         }
                         rx_buf.extend_from_slice(&chunk[..n]);
                     }
                 }
             }
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(last_inbound_at + Duration::from_secs(35))) => {
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                last_inbound_at
+                    + standby_inbound_silence_timeout(
+                        on_paired.is_some() && !authenticated && pre_auth_started_at.is_none(),
+                    ),
+            )) => {
                 break;
             }
             async_reply = async_rpc_rx.recv() => {
@@ -21845,8 +21874,67 @@ pub fn compute_overlay_slow_start_pacing(
     in_slow_start: bool,
     in_active_congestion: bool,
 ) -> OverlaySlowStartPacing {
+    compute_wan_or_overlay_slow_start_pacing(
+        if is_overlay_peer {
+            QosLinkProfile::WanP2pDirect
+        } else {
+            QosLinkProfile::OfficialRelay
+        },
+        is_overlay_peer,
+        udp_active,
+        fps_cap,
+        ack_count,
+        in_slow_start,
+        in_active_congestion,
+    )
+}
+
+/// Cold-start pacing for `WanP2pDirect` (including 5G cellular P2P, `fb_9509b3a3`) and overlay
+/// peers (`EasyTier`/`Tailscale`, `fb_df9c2f06`), while preserving rapid `1.85x / 250ms`
+/// slow-start on clean `PrivateCloudRelay` / `OfficialRelay` / `LanDirect` links.
+pub(crate) fn compute_wan_or_overlay_slow_start_pacing(
+    link_profile: QosLinkProfile,
+    is_overlay_peer: bool,
+    udp_active: bool,
+    fps_cap: u32,
+    ack_count: u64,
+    in_slow_start: bool,
+    in_active_congestion: bool,
+) -> OverlaySlowStartPacing {
     let clamped_cap = fps_cap.clamp(1, 144);
     if !is_overlay_peer {
+        if link_profile == QosLinkProfile::WanP2pDirect {
+            let max_in_flight_frames_cap = if ack_count < 4 {
+                Some(4)
+            } else if in_slow_start || in_active_congestion {
+                Some(8)
+            } else {
+                None
+            };
+            let max_in_flight_bytes_cap = if ack_count < 4 || in_active_congestion {
+                Some(512 * 1024)
+            } else if in_slow_start {
+                Some(1024 * 1024)
+            } else {
+                None
+            };
+            let ramp_fps_cap = if ack_count < 4 {
+                Some(30.min(clamped_cap))
+            } else {
+                None
+            };
+            return OverlaySlowStartPacing {
+                initial_seed_bps: if udp_active { 7_500_000 } else { 4_500_000 },
+                initial_fps_cap: Some(clamped_cap.min(30)),
+                max_in_flight_frames_cap,
+                max_in_flight_bytes_cap,
+                slow_start_growth_factor: 1.35,
+                slow_start_probe_interval_ms: 400,
+                slow_start_min_acks: 3,
+                ramp_fps_cap,
+                fps_ramp_max_step: 6,
+            };
+        }
         return OverlaySlowStartPacing {
             initial_seed_bps: if udp_active { 7_500_000 } else { 4_500_000 },
             initial_fps_cap: None,
@@ -22927,7 +23015,8 @@ impl VideoQosController {
         {
             return;
         }
-        let pacing = compute_overlay_slow_start_pacing(
+        let pacing = compute_wan_or_overlay_slow_start_pacing(
+            self.link_profile,
             self.is_overlay_peer,
             udp_active,
             self.fps_cap,
@@ -23413,9 +23502,10 @@ impl VideoQosController {
                 4 => bdp_frames.min(6),
                 _ => 4,
             };
-            if self.is_overlay_peer && self.link_profile == QosLinkProfile::WanP2pDirect {
-                let pacing = compute_overlay_slow_start_pacing(
-                    true,
+            if self.link_profile == QosLinkProfile::WanP2pDirect {
+                let pacing = compute_wan_or_overlay_slow_start_pacing(
+                    self.link_profile,
+                    self.is_overlay_peer,
                     !self.tcp_video_active,
                     self.fps_cap,
                     self.ack_count,
@@ -23469,9 +23559,10 @@ impl VideoQosController {
             };
             (link_floor_kb * 1024) as f64
         };
-        if self.is_overlay_peer && self.link_profile == QosLinkProfile::WanP2pDirect {
-            let pacing = compute_overlay_slow_start_pacing(
-                true,
+        if self.link_profile == QosLinkProfile::WanP2pDirect {
+            let pacing = compute_wan_or_overlay_slow_start_pacing(
+                self.link_profile,
+                self.is_overlay_peer,
                 !self.tcp_video_active,
                 self.fps_cap,
                 self.ack_count,
@@ -24062,7 +24153,7 @@ impl VideoQosController {
     pub fn on_ack(&mut self, ack: VideoFrameAck, now: Instant) {
         self.peer_supports_ack = true;
         let is_live_udp_loss = ack.has_udp_loss_hint() && !self.tcp_demoted;
-        if is_live_udp_loss {
+        if is_live_udp_loss || (ack.has_fec_recovered() && !self.tcp_demoted && !self.is_lan_link) {
             self.fec.on_packet_loss(false);
         }
         if ack.requests_keyframe() {
@@ -24678,7 +24769,8 @@ impl VideoQosController {
                 // relay/direct ACKs, with gentler `1.25x / 500ms` (after >=4 clean ACKs) on
                 // virtual-TUN overlay peers (EasyTier/Tailscale) so TUN queues never overflow
                 // into a 2.5s UDP stall (`fb_df9c2f06`).
-                let overlay_pacing = compute_overlay_slow_start_pacing(
+                let overlay_pacing = compute_wan_or_overlay_slow_start_pacing(
+                    self.link_profile,
                     self.is_overlay_peer,
                     !self.tcp_video_active,
                     self.fps_cap,
@@ -24690,7 +24782,7 @@ impl VideoQosController {
                     && self.in_slow_start
                     && !self.data_saver
                     && self.ack_count >= overlay_pacing.slow_start_min_acks
-                    && (!self.is_overlay_peer
+                    && ((self.link_profile != QosLinkProfile::WanP2pDirect && !self.is_overlay_peer)
                         || (!ack.has_udp_loss_hint() && !ack.has_fec_recovered()))
                     && (!frame_app_limited || acked_bytes >= 16_384)
                     && queue_delay_ms < 18.0
@@ -25070,7 +25162,8 @@ impl VideoQosController {
                 || (self.preset == StreamQualityPreset::Auto
                     && self.current_fps > bpp_fps_ceil.saturating_add(4));
 
-            let overlay_fps_pacing = compute_overlay_slow_start_pacing(
+            let overlay_fps_pacing = compute_wan_or_overlay_slow_start_pacing(
+                self.link_profile,
                 self.is_overlay_peer,
                 !self.tcp_video_active,
                 eff_cap,
@@ -38357,6 +38450,20 @@ mod tests {
     }
 
     #[test]
+    fn standby_inbound_silence_timeout_uses_105s_for_unpaired_standby_and_35s_otherwise() {
+        assert_eq!(
+            standby_inbound_silence_timeout(true),
+            Duration::from_secs(105),
+            "unpaired standby host must outlive relay 90s rotation"
+        );
+        assert_eq!(
+            standby_inbound_silence_timeout(false),
+            Duration::from_secs(35),
+            "paired, authenticated, direct, or ephemeral sockets must keep strict 35s timeout"
+        );
+    }
+
+    #[test]
     fn effective_hybrid_patch_kbps_respects_mobile_lan_cap_and_desktop_boost() {
         // Explicit mobile cap < 12_000 on LAN must never be boosted to 24–48 Mbps.
         assert_eq!(
@@ -39493,6 +39600,18 @@ mod tests {
         assert!(udp_q.in_slow_start);
         assert!(udp_q.has_live_rate_control);
         assert!((udp_q.target_bps - 7_500_000.0).abs() < 1.0);
+        assert_eq!(
+            udp_q.current_fps, 30,
+            "WanP2pDirect cold start must cap initial FPS to <= 30 until first 4 ACKs"
+        );
+        assert!(
+            udp_q.max_in_flight_wan() <= 4,
+            "WanP2pDirect cold start must cap in-flight frames to <= 4 to prevent 5G burst overflow"
+        );
+        assert!(
+            udp_q.max_in_flight_wan_bytes() <= 512 * 1024,
+            "WanP2pDirect cold start must cap in-flight bytes to <= 512 KiB"
+        );
         assert_eq!(
             udp_q.auto_res_cap_px,
             VideoQosController::default_res_cap_for_profile(QosLinkProfile::WanP2pDirect, false)

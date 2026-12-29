@@ -106,9 +106,10 @@ import {
 } from "../utils/deviceRouteOverride";
 import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
+import { AnimatedSheetStage } from "./AnimatedSheetStage";
 import {
   GroupFolderIcon,
-  KukuLogo,
+  KukuVmLogo,
   OfflineScreenArt,
   RemoteAssistPlusIcon,
   SearchIcon,
@@ -1493,7 +1494,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     onClick={() => toggleGroupCollapse(groupId, isHostOffline)}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                      <KukuLogo size={32} />
+                      <KukuVmLogo size={32} />
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontSize: 14, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {hostName}
@@ -1551,12 +1552,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 openKey={swipedRowKey}
                                 onOpenKeyChange={setSwipedRowKey}
                                 deleting={deletingRowKey === vmRowKey}
+                                transferLabel={t("hosts.swipeTransferAction")}
+                                transferDisabled={
+                                  entry.kind === "connected"
+                                    ? false
+                                    : !entry.node.online || connecting
+                                }
+                                transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                                onTransfer={() => {
+                                  if (entry.kind === "connected") {
+                                    onSelectConnectedTarget(entry.host, tg, "transfer");
+                                  } else if (entry.node.online) {
+                                    onEnterCloudTarget(entry.node, tg.id, "transfer");
+                                  }
+                                }}
                                 manageLabel={t("hosts.manageAction")}
                                 deleteLabel={
                                   entry.kind === "connected"
                                     ? t("hosts.disconnectBtn")
                                     : t("hosts.deleteAction")
                                 }
+                                isDisconnect={entry.kind === "connected"}
                                 onManage={() => {
                                   if (entry.kind === "connected") {
                                     openManageSheet({
@@ -1593,7 +1609,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                                   <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
                                     <span className="kr-show-mobile" style={{ flexShrink: 0 }}>
-                                      <KukuLogo size={26} />
+                                      <KukuVmLogo size={26} />
                                     </span>
                                     <div style={{ minWidth: 0 }}>
                                       <div style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -1642,7 +1658,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                         justifyContent: "center",
                                       }}
                                     >
-                                      <KukuLogo size={38} />
+                                      <KukuVmLogo size={38} />
                                     </div>
                                   ) : (
                                     <div
@@ -1772,8 +1788,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       openKey={swipedRowKey}
                       onOpenKeyChange={setSwipedRowKey}
                       deleting={deletingRowKey === connRowKey}
+                      transferLabel={t("hosts.swipeTransferAction")}
+                      transferDisabled={!primaryTarget}
+                      transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                      onTransfer={
+                        primaryTarget
+                          ? () => onSelectConnectedTarget(entry.host, primaryTarget, "transfer")
+                          : undefined
+                      }
                       manageLabel={t("hosts.manageAction")}
                       deleteLabel={t("hosts.disconnectBtn")}
+                      isDisconnect
                       onManage={() => {
                         if (primaryTarget) {
                           openManageSheet({
@@ -1945,6 +1970,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     openKey={swipedRowKey}
                     onOpenKeyChange={setSwipedRowKey}
                     deleting={deletingRowKey === cloudRowKey}
+                    transferLabel={t("hosts.swipeTransferAction")}
+                    transferDisabled={!canStreamDesktop || connecting}
+                    transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                    onTransfer={
+                      canStreamDesktop
+                        ? () =>
+                            onEnterCloudTarget(
+                              n,
+                              n.targets[0]?.id ?? "display-0",
+                              "transfer"
+                            )
+                        : undefined
+                    }
                     manageLabel={t("hosts.manageAction")}
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "cloud", node: n, isDesktop: true })}
@@ -2136,8 +2174,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         openKey={swipedRowKey}
                         onOpenKeyChange={setSwipedRowKey}
                         deleting={deletingRowKey === connPhoneRowKey}
+                        transferLabel={t("hosts.swipeTransferAction")}
+                        transferDisabled={!tg}
+                        transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                        onTransfer={
+                          tg
+                            ? () => onSelectConnectedTarget(entry.host, tg, "transfer")
+                            : undefined
+                        }
                         manageLabel={t("hosts.manageAction")}
                         deleteLabel={t("hosts.disconnectBtn")}
+                        isDisconnect
                         onManage={() => {
                           if (tg) {
                             openManageSheet({
@@ -2272,6 +2319,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       openKey={swipedRowKey}
                       onOpenKeyChange={setSwipedRowKey}
                       deleting={deletingRowKey === cloudPhoneRowKey}
+                      transferLabel={t("hosts.swipeTransferAction")}
+                      transferDisabled={!n.online || connecting}
+                      transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                      onTransfer={
+                        n.online
+                          ? () =>
+                              onEnterCloudTarget(
+                                n,
+                                n.targets[0]?.id ?? "primary",
+                                "transfer"
+                              )
+                          : undefined
+                      }
                       manageLabel={t("hosts.manageAction")}
                       deleteLabel={t("hosts.deleteAction")}
                       onManage={() => openManageSheet({ kind: "cloud", node: n, isDesktop: false })}
@@ -2350,6 +2410,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     openKey={swipedRowKey}
                     onOpenKeyChange={setSwipedRowKey}
                     deleting={deletingRowKey === lanRowKey}
+                    transferLabel={t("hosts.swipeTransferAction")}
+                    transferDisabled
+                    transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
                     manageLabel={t("hosts.manageAction")}
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk })}
@@ -2468,6 +2531,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     openKey={swipedRowKey}
                     onOpenKeyChange={setSwipedRowKey}
                     deleting={deletingRowKey === bmRowKey}
+                    transferLabel={t("hosts.swipeTransferAction")}
+                    transferDisabled
+                    transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
                     manageLabel={t("hosts.manageAction")}
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "bookmark", bookmark: bm })}
@@ -2727,6 +2793,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   </Button>
                 </header>
                 <div className="ku-device-sheet-body min-h-0 overflow-y-auto p-5">
+                  <AnimatedSheetStage
+                    pageKey={sheetDeleteConfirm ? "delete_confirm" : "main"}
+                    direction={sheetDeleteConfirm ? "push" : "pop"}
+                  >
                   {sheetDeleteConfirm ? (
                     <section role="alert" className="grid gap-4">
                       <p className="break-words text-sm leading-6">
@@ -3145,10 +3215,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               <CollapsibleTrigger asChild>
                                 <Button type="button" variant="ghost" className="group w-full justify-between px-1">
                                   {t("desk.mobileTools")}
-                                  <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                                  <ChevronDown className="transition-transform duration-200 group-data-[state=open]:rotate-180" aria-hidden="true" />
                                 </Button>
                               </CollapsibleTrigger>
-                              <CollapsibleContent className="grid grid-cols-1 gap-2 py-2">
+                              <CollapsibleContent className="ku-collapsible-body grid grid-cols-1 gap-2 py-2">
                                 {canControl && d.kind !== "connected" && onPromptPasswordConnect && (
                                   <Button variant="outline" size="default"
                                     type="button"
@@ -3223,10 +3293,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           <CollapsibleTrigger asChild>
                             <Button type="button" variant="ghost" className="group w-full justify-between px-1">
                               <span>{t("hosts.endpointsTitle")} ({resolvedEndpoints.length})</span>
-                              <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                              <ChevronDown className="transition-transform duration-200 group-data-[state=open]:rotate-180" aria-hidden="true" />
                             </Button>
                           </CollapsibleTrigger>
-                          <CollapsibleContent className="grid gap-2 py-2">
+                          <CollapsibleContent className="ku-collapsible-body grid gap-2 py-2">
                             {Boolean(devId) && (() => {
                               const curNode =
                                 d.kind === "cloud"
@@ -3384,10 +3454,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         <CollapsibleTrigger asChild>
                           <Button type="button" variant="ghost" className="group w-full justify-between px-1">
                             {customGroups.length ? t("desk.mobileDetails") : t("desk.mobileDetailsSingle")}
-                            <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                            <ChevronDown className="transition-transform duration-200 group-data-[state=open]:rotate-180" aria-hidden="true" />
                           </Button>
                         </CollapsibleTrigger>
-                        <CollapsibleContent className="grid gap-2 py-2">
+                        <CollapsibleContent className="ku-collapsible-body grid gap-2 py-2">
                           <label className="text-xs text-muted-foreground" htmlFor="ku-device-alias">
                             {t("hosts.deviceAliasLabel")}
                           </label>
@@ -3455,6 +3525,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       </Button>
                     </div>
                   )}
+                  </AnimatedSheetStage>
                 </div>
               </DialogContent>
             </Dialog>

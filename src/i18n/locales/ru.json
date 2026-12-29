@@ -363,7 +363,10 @@
     "searchKwAccountCloudSync": "настройки облако синхронизация шифрование E2EE prefs cloud sync",
     "searchKwAccountOAuth": "пароль OAuth OIDC сторонний вход привязка Google GitHub Apple password",
     "hideSidebarBtn": "Скрыть боковое меню",
-    "showSidebarBtn": "Показать боковое меню"
+    "showSidebarBtn": "Показать боковое меню",
+    "collapseRailBtn": "Свернуть в панель значков",
+    "expandRailBtn": "Развернуть боковое меню",
+    "openDeviceFlyout": "Все устройства ({count}) · Поиск"
   },
   "app": {
     "brand": "KuKu Remote",
@@ -746,6 +749,8 @@
     "vmGuardViewOnlyBtn": "Только просмотр",
     "bgKeepaliveHint": "В фоне · мгновенный возврат",
     "tapToControl": "Управл.",
+    "swipeTransferAction": "Файлы",
+    "swipeTransferOfflineHint": "Устройство не в сети или удалённый доступ отключён",
     "manageAction": "Настр.",
     "deleteAction": "Удалить",
     "deleteDeviceBtn": "Удалить устройство",
@@ -925,7 +930,7 @@
     "proHostDisplayResCurrent": "Текущее {w}×{h}",
     "proHostDisplayResAppliedToast": "Разрешение изменено на {res}",
     "proHostDisplayResRestoredToast": "Восстановлено родное разрешение ({res})",
-    "proHudStatsToggle": "FPS на панели",
+    "proHudStatsToggle": "FPS и сеть на панели",
     "proSectionInput": "Курсор и ввод",
     "proGameMouseLock": "Захват мыши FPS",
     "proViewOnly": "Только просмотр",

@@ -363,7 +363,10 @@
     "searchKwAccountCloudSync": "設定 クラウド 同期 暗号化 バックアップ E2EE prefs cloud sync",
     "searchKwAccountOAuth": "パスワード サードパーティ ログイン 連携 Google GitHub Apple OAuth OIDC password",
     "hideSidebarBtn": "サイドバーを隠す",
-    "showSidebarBtn": "サイドバーを表示"
+    "showSidebarBtn": "サイドバーを表示",
+    "collapseRailBtn": "アイコンレールに折りたたむ",
+    "expandRailBtn": "サイドバーを展開",
+    "openDeviceFlyout": "すべてのデバイス ({count}) · 検索"
   },
   "app": {
     "brand": "KuKu Remote",
@@ -746,6 +749,8 @@
     "vmGuardViewOnlyBtn": "表示のみ（停止維持）",
     "bgKeepaliveHint": "バックグラウンド待機・即時復帰",
     "tapToControl": "操作",
+    "swipeTransferAction": "転送",
+    "swipeTransferOfflineHint": "オフラインまたは待受無効のため転送できません",
     "manageAction": "管理",
     "deleteAction": "削除",
     "deleteDeviceBtn": "端末を削除",
@@ -925,7 +930,7 @@
     "proHostDisplayResCurrent": "現在 {w}×{h}",
     "proHostDisplayResAppliedToast": "ホスト解像度を {res} に切り替えました",
     "proHostDisplayResRestoredToast": "ホスト標準解像度 ({res}) に戻しました",
-    "proHudStatsToggle": "バーにFPS表示",
+    "proHudStatsToggle": "バーにFPSと速度",
     "proSectionInput": "ポインターと入力",
     "proGameMouseLock": "FPSマウスロック",
     "proViewOnly": "閲覧専用モード",

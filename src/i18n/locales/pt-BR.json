@@ -363,7 +363,10 @@
     "searchKwAccountCloudSync": "preferências nuvem sincronizar criptografado E2EE backup prefs cloud sync",
     "searchKwAccountOAuth": "senha OAuth OIDC login terceiros vincular Google GitHub Apple password",
     "hideSidebarBtn": "Ocultar barra lateral",
-    "showSidebarBtn": "Mostrar barra lateral"
+    "showSidebarBtn": "Mostrar barra lateral",
+    "collapseRailBtn": "Recolher para barra de ícones",
+    "expandRailBtn": "Expandir barra lateral",
+    "openDeviceFlyout": "Todos os dispositivos ({count}) · Buscar"
   },
   "app": {
     "brand": "KuKu Remote",
@@ -746,6 +749,8 @@
     "vmGuardViewOnlyBtn": "Apenas ver (manter desligada)",
     "bgKeepaliveHint": "Ativo em 2º plano · Retomada instantânea",
     "tapToControl": "Controlar",
+    "swipeTransferAction": "Arquivos",
+    "swipeTransferOfflineHint": "Dispositivo offline ou acesso remoto pausado",
     "manageAction": "Gerenciar",
     "deleteAction": "Excluir",
     "deleteDeviceBtn": "Excluir dispositivo",
@@ -925,7 +930,7 @@
     "proHostDisplayResCurrent": "Atual {w}×{h}",
     "proHostDisplayResAppliedToast": "Monitor do host alterado para {res}",
     "proHostDisplayResRestoredToast": "Resolução nativa do host restaurada ({res})",
-    "proHudStatsToggle": "Mostrar FPS na barra",
+    "proHudStatsToggle": "FPS e rede na barra",
     "proSectionInput": "Cursor e entrada",
     "proGameMouseLock": "Trava de mouse FPS",
     "proViewOnly": "Apenas visualizar",

@@ -273,3 +273,173 @@ fn android_accessibility_touch_synthesizer_prevents_double_tap_and_hold_rapid_cl
         "fb_5cac575c: rescue tap is only allowed when dispatchGesture synchronously returned false on an atomic non-continuation tap"
     );
 }
+
+#[test]
+fn android_sleep_respect_and_legacy_webview_feedback_vh_fallback_invariants() {
+    // Regression for fb_6b524e2c:
+    // 1. Android MediaProjection service must release its screen wakelock immediately on
+    //    ACTION_SCREEN_OFF and default requestSyncFrame(wakeIfScreenOff = false) so passive
+    //    keyframe/static-screen ticks never keep waking a sleeping phone.
+    // 2. Feedback modal CSS must include `vh` fallbacks before `dvh` for older Android WebViews
+    //    (e.g. Xiaomi 8 MIUI / Chrome < 108) so height is never dropped under `overflow: hidden`.
+    let mp_path = repo_root()
+        .join("kuku-remote/plugins/tauri-plugin-kuku-android/src/agentMain/kotlin/com/kukuvm/remote/agent/KukuMediaProjectionService.kt");
+    let mp_src = fs::read_to_string(&mp_path).expect("read KukuMediaProjectionService.kt");
+
+    assert!(
+        mp_src.contains("fun requestSyncFrame(wakeIfScreenOff: Boolean = false)"),
+        "fb_6b524e2c: KukuMediaProjectionService.requestSyncFrame must default wakeIfScreenOff = false"
+    );
+    let screen_off_pos = mp_src
+        .find("Intent.ACTION_SCREEN_OFF ->")
+        .expect("ACTION_SCREEN_OFF branch");
+    let screen_on_pos = mp_src[screen_off_pos..]
+        .find("Intent.ACTION_SCREEN_ON")
+        .expect("ACTION_SCREEN_ON branch");
+    let screen_off_body = &mp_src[screen_off_pos..screen_off_pos + screen_on_pos];
+    assert!(
+        screen_off_body.contains("releaseSessionScreenWakeLock()"),
+        "fb_6b524e2c: ACTION_SCREEN_OFF must immediately release session screen wakelock"
+    );
+
+    let ws_css = fs::read_to_string(repo_root().join("kuku-remote/src/workspace.css"))
+        .expect("read workspace.css");
+    assert!(
+        ws_css.contains("height:min(92vh,640px); height:min(92dvh,640px);"),
+        "fb_6b524e2c: .ku-feedback must provide vh fallback before dvh for older Android WebViews"
+    );
+}
+
+#[test]
+fn desktop_topbar_hud_toggle_controls_fps_and_locks_metric_widths() {
+    // Regression for fb_96da09fc:
+    // Clicking the topbar FPS/stats toggle must toggle BOTH FPS and speed (not speed alone),
+    // and speed/FPS/RTT spans must reserve fixed tabular-nums widths so the floating topbar
+    // never jitters horizontally as network speed fluctuates.
+    let bar_src = fs::read_to_string(
+        repo_root().join("kuku-remote/src/components/DesktopStageBar.tsx"),
+    )
+    .expect("read DesktopStageBar.tsx");
+    assert!(
+        bar_src.contains("{showHudStats && (")
+            && bar_src.contains("className=\"kr-pro-hud-metric kr-pro-hud-fps\"")
+            && bar_src.contains("{showHudStats && barLayout.showHudSpeed && ("),
+        "fb_96da09fc: DesktopStageBar must gate both FPS and speed on showHudStats without unmounting speed on idle"
+    );
+
+    let styles_css = fs::read_to_string(repo_root().join("kuku-remote/src/styles.css"))
+        .expect("read styles.css");
+    assert!(
+        styles_css.contains(".kr-pro-hud-fps")
+            && styles_css.contains(".kr-pro-hud-speed")
+            && styles_css.contains("min-width: 68px;"),
+        "fb_96da09fc: styles.css must pin tabular-nums min-widths on topbar FPS/RTT/speed metrics"
+    );
+}
+
+#[test]
+fn issue_127_ios16_safe_area_webcontent_recovery_and_quality_rpc_contracts() {
+    let root = repo_root();
+
+    // 1. iOS bridge: native safeAreaInsets -> CSS vars on initial setup & viewport sync,
+    //    plus Tauri-safe WKWebView WebContent termination recovery.
+    let ios_bridge = fs::read_to_string(root.join("kuku-remote/backend/src/ios_bridge.m"))
+        .expect("read ios_bridge.m");
+    assert!(
+        ios_bridge.contains("safeAreaInsets")
+            && ios_bridge.contains("--kuku-safe-top")
+            && ios_bridge.contains("--kuku-safe-right")
+            && ios_bridge.contains("--kuku-safe-bottom")
+            && ios_bridge.contains("--kuku-safe-left"),
+        "Issue #127 regression: ios_bridge.m must inject all four --kuku-safe-* CSS vars from safeAreaInsets"
+    );
+
+    let full_bleed_start = ios_bridge
+        .find("static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {")
+        .expect("kuku_ios_configure_webview_full_bleed_on_main definition");
+    let sync_start = ios_bridge
+        .find("static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJs) {")
+        .expect("kuku_ios_schedule_webview_viewport_sync_on_main definition");
+    let reapply_start = ios_bridge
+        .find("static void kuku_ios_reapply_display_state_on_main(void) {")
+        .expect("kuku_ios_reapply_display_state_on_main definition");
+    let full_bleed_body = &ios_bridge[full_bleed_start..sync_start];
+    let sync_body = &ios_bridge[sync_start..reapply_start];
+    assert!(
+        full_bleed_body.contains("kuku_ios_sync_safe_area_css_vars_on_main(webView)")
+            && full_bleed_body.contains("kuku_ios_install_webview_recovery_delegate_on_main(webView)"),
+        "Issue #127 regression: kuku_ios_configure_webview_full_bleed_on_main must sync safe-area CSS vars and install WebContent recovery delegate"
+    );
+    assert!(
+        sync_body.contains("kuku_ios_sync_safe_area_css_vars_on_main("),
+        "Issue #127 regression: kuku_ios_schedule_webview_viewport_sync_on_main must re-inject safe-area CSS vars on every delayed orientation/viewport sync"
+    );
+    assert!(
+        ios_bridge.contains("webViewWebContentProcessDidTerminate:")
+            && ios_bridge.contains("kuku_ios_schedule_webcontent_recovery_on_main")
+            && ios_bridge.contains("setNavigationDelegate:"),
+        "Issue #127 regression: ios_bridge.m must handle webViewWebContentProcessDidTerminate: safely without breaking Tauri navigationDelegate"
+    );
+
+    // 2. CSS: landscape edge toolbar clears Dynamic Island, and .kr-kuku-sheet avoids nested blur.
+    let styles_css = fs::read_to_string(root.join("kuku-remote/src/styles.css"))
+        .expect("read styles.css");
+    let landscape_edge_start = styles_css
+        .find(".kr-stage-main.kr-landscape-mode .kr-kuku-edge-zones {")
+        .expect("landscape edge zones rule");
+    let landscape_edge_end = styles_css[landscape_edge_start..]
+        .find('}')
+        .expect("closing brace for landscape edge zones");
+    let landscape_edge_body =
+        &styles_css[landscape_edge_start..landscape_edge_start + landscape_edge_end];
+    assert!(
+        landscape_edge_body.contains(
+            "left: calc(var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))) + 6px);"
+        ),
+        "Issue #127 regression: .kr-stage-main.kr-landscape-mode .kr-kuku-edge-zones must offset past --kr-stage-safe-left + 6px to clear Dynamic Island"
+    );
+
+    for selector in [".kr-kuku-card-group {", ".kr-kuku-quick-tile {"] {
+        let start = styles_css
+            .find(selector)
+            .unwrap_or_else(|| panic!("missing CSS selector {selector}"));
+        let end = styles_css[start..].find('}').expect("closing brace");
+        let block = &styles_css[start..start + end];
+        assert!(
+            !block.contains("backdrop-filter"),
+            "Issue #127 regression: {selector} inside .kr-kuku-sheet must NOT nest backdrop-filter (causes iOS 16 WebKit GPUProcess freeze over live video)"
+        );
+    }
+
+    // 3. App.tsx: unconditional lastAppliedStreamQualityRef dedup + 150ms trailing coalesce in handleApplyStreamQuality.
+    let app_tsx =
+        fs::read_to_string(root.join("kuku-remote/src/App.tsx")).expect("read App.tsx");
+    let auto_sig_pos = app_tsx
+        .find("const nextQualitySig = buildStreamQualitySignature(")
+        .expect("auto-quality nextQualitySig");
+    let send_quality_pos = app_tsx[auto_sig_pos..]
+        .find("const sendQuality = () => {")
+        .expect("auto-quality sendQuality");
+    let auto_dedup_window = &app_tsx[auto_sig_pos..auto_sig_pos + send_quality_pos];
+    assert!(
+        auto_dedup_window.contains("lastAppliedStreamQualityRef.current?.hostId === activeHostId")
+            && auto_dedup_window.contains("lastAppliedStreamQualityRef.current.sig === nextQualitySig")
+            && !auto_dedup_window.contains("prevTrigger.activeTargetId !== nextTrigger.activeTargetId"),
+        "Issue #127 regression: auto-quality useEffect must unconditionally deduplicate identical lastAppliedStreamQualityRef signatures"
+    );
+
+    let apply_start = app_tsx
+        .find("const handleApplyStreamQuality = useCallback(")
+        .expect("handleApplyStreamQuality");
+    let toggle_yuv_pos = app_tsx[apply_start..]
+        .find("const handleTogglePreferYuv444 = useCallback(")
+        .expect("handleTogglePreferYuv444");
+    let apply_body = &app_tsx[apply_start..apply_start + toggle_yuv_pos];
+    assert!(
+        apply_body.contains("streamQualityCoalesceTimerRef")
+            && apply_body.contains("pendingStreamQualityRpcRef")
+            && apply_body.contains("}, 150);")
+            && app_tsx.contains("clearPendingStreamQualityCoalesce"),
+        "Issue #127 regression: handleApplyStreamQuality must coalesce rapid taps with a 150ms trailing timer and clean up pending timers"
+    );
+}
