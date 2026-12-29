@@ -7273,39 +7273,55 @@ mod desktop_unlock {
         None
     }
 
-    fn locked_or_prelogin() -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Session {
+        Locked,
+        Prelogin,
+    }
+
+    fn locked_session() -> Option<Session> {
         let mut buffer = PWSTR::null();
         let mut bytes = 0;
-        // SAFETY: WTS owns the returned buffer until WTSFreeMemory. Check its size
-        // and info level before reading the level-1 union member.
+        // SAFETY: WTS owns the buffer. Never read the union until both guards hold.
         unsafe {
             if WTSQuerySessionInformationW(
                 None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buffer, &mut bytes,
-            ).is_err() || buffer.is_null() {
-                stage("wts_query_failed");
-                return false;
+            ).is_err() {
+                return missing("wts_query_failed");
             }
-            let ok = bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && {
+            if buffer.is_null() {
+                return missing("wts_empty");
+            }
+            let session = if (bytes as usize) < std::mem::size_of::<WTSINFOEXW>() {
+                missing("wts_short")
+            } else {
                 let info = &*buffer.0.cast::<WTSINFOEXW>();
-                info.Level == 1 && {
+                if info.Level != 1 {
+                    missing("wts_level")
+                } else {
                     let state = info.Data.WTSInfoExLevel1;
-                    let is_locked_user = state.SessionState == WTSActive
-                        && state.UserName[0] != 0
-                        && state.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
-                    // Fresh-boot / signed-out Winlogon screen has no logged-in user yet.
-                    // UAC always runs inside a logged-in session with foreground consent.exe.
-                    let is_prelogin = (state.SessionState == WTSActive
-                        || state.SessionState == WTSConnected)
-                        && state.UserName[0] == 0;
-                    if !is_locked_user && !is_prelogin {
-                        stage("wts_not_locked");
+                    if state.SessionState == WTSActive && state.UserName[0] != 0 {
+                        if state.SessionFlags == WTS_SESSIONSTATE_LOCK as i32 {
+                            Some(Session::Locked)
+                        } else {
+                            missing("wts_not_locked")
+                        }
+                    } else if (state.SessionState == WTSActive || state.SessionState == WTSConnected)
+                        && state.UserName[0] == 0
+                    {
+                        Some(Session::Prelogin)
+                    } else {
+                        missing("wts_inactive")
                     }
-                    is_locked_user || is_prelogin
                 }
             };
             WTSFreeMemory(buffer.0.cast());
-            ok
+            session
         }
+    }
+
+    fn locked_or_prelogin() -> bool {
+        locked_session().is_some()
     }
 
     enum LoginSurface {
@@ -7336,10 +7352,11 @@ mod desktop_unlock {
             let image = String::from_utf16(&image[..len as usize]).ok().or_else(|| missing("image_decode_failed"))?;
             let system = String::from_utf16(&system[..n]).ok().or_else(|| missing("system_decode_failed"))?;
             if image.eq_ignore_ascii_case(&format!(r"{system}\LogonUI.exe")) {
+                stage("system_logon");
                 return Some(LoginSurface::Logon(pid));
             }
             // LockApp can only signal a pending probe, never a valid credential target.
-            let (windows, _) = system.rsplit_once('\\')?;
+            let (windows, _) = system.rsplit_once('\\').or_else(|| missing("system_parent_unavailable"))?;
             image
                 .eq_ignore_ascii_case(&format!(
                     r"{windows}\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe"
@@ -7619,20 +7636,96 @@ mod desktop_unlock {
         result
     }
 
-    fn checked_unlock(password: Option<&str>, mode: &str) -> DesktopUnlockStatus {
-        // Bind before COM can create any thread-owned windows.
-        if !locked_or_prelogin()
-            || !bind_fresh_thread_to_active_input_desktop()
-                .or_else(|| missing("bind_failed"))
-                .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
+    fn desktop_tag(name: &str) -> &'static str {
+        if name.eq_ignore_ascii_case("Winlogon") {
+            "desktop_winlogon"
+        } else if name.eq_ignore_ascii_case("Default") {
+            "desktop_default"
+        } else if name.eq_ignore_ascii_case("ScreenSaver") || name.eq_ignore_ascii_case("Screen-saver") {
+            "desktop_screensaver"
+        } else if name.eq_ignore_ascii_case("Active") {
+            "desktop_name_unavailable"
+        } else {
+            "desktop_other"
+        }
+    }
+
+    static LAST_TAP: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    // This path can only dismiss the system curtain. A new probe on Winlogon
+    // must independently verify LogonUI and its focused field before submission.
+    fn probe_external_curtain(bound: &str, session: Session, probe: bool) -> DesktopUnlockStatus {
+        use DesktopUnlockStatus::{Rejected, Waiting};
+        if !probe || session != Session::Locked {
+            stage("non_winlogon_denied");
+            return Rejected;
+        }
+        if !bound.eq_ignore_ascii_case("Default")
+            && !bound.eq_ignore_ascii_case("ScreenSaver")
+            && !bound.eq_ignore_ascii_case("Screen-saver")
         {
-            stage("lock_or_bind_check");
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "host.unlock",
-                &format!("win_unlock mode={mode} ok=false reason=skip_not_winlogon"),
-            );
-            return DesktopUnlockStatus::Rejected;
+            stage("desktop_denied");
+            return Rejected;
+        }
+        let Some(LoginSurface::Curtain) = login_surface() else {
+            stage("not_system_curtain");
+            return Rejected;
+        };
+        stage("outside_curtain");
+        if locked_session() != Some(Session::Locked) {
+            stage("session_changed");
+            return Rejected;
+        }
+        let Some(active) = query_active_input_desktop_name() else {
+            stage("active_query_failed");
+            return Rejected;
+        };
+        if active.eq_ignore_ascii_case("Winlogon") {
+            stage("switched_reprobe");
+            return Waiting;
+        }
+        if !active.eq_ignore_ascii_case(bound) || !matches!(login_surface(), Some(LoginSurface::Curtain)) {
+            stage("curtain_changed");
+            return Rejected;
+        }
+        // Duplicate probes can race the transition; one curtain tap is enough.
+        let Ok(mut last) = LAST_TAP.try_lock() else {
+            stage("curtain_busy");
+            return Waiting;
+        };
+        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(18)) {
+            stage("curtain_already_requested");
+            return Waiting;
+        }
+        if !send_vk_tap_with_hold(0x20, 30) {
+            stage("outside_dismiss_failed");
+            return Rejected;
+        }
+        *last = Some(std::time::Instant::now());
+        stage("outside_dismissed");
+        Waiting
+    }
+
+    fn checked_unlock(password: Option<&str>, mode: &str) -> DesktopUnlockStatus {
+        use DesktopUnlockStatus::Rejected;
+        let Some(session) = locked_session() else {
+            return Rejected;
+        };
+        stage(match session {
+            Session::Locked => "wts_locked",
+            Session::Prelogin => "wts_prelogin",
+        });
+        // Bind before COM can create any thread-owned windows.
+        let Some(bound) = bind_fresh_thread_to_active_input_desktop() else {
+            stage("bind_failed");
+            return Rejected;
+        };
+        stage(desktop_tag(&bound));
+        if !bound.eq_ignore_ascii_case("Winlogon") {
+            return probe_external_curtain(&bound, session, password.is_none());
+        }
+        if let Ok(mut last) = LAST_TAP.try_lock() {
+            *last = None;
         }
         unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
