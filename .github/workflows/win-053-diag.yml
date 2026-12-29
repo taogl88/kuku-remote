@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE_SHA: '1f0e0abfee2e9778c214c3d55327aaf1a9ea4592'
+  SOURCE_SHA: '9ca8e48d0e9e3ec543b701f247498b54f410e975'
   KUKU_COMMUNITY_BUILD: '1'
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   CARGO_PROFILE_RELEASE_LTO: 'off'
@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(git rev-parse 'HEAD^{tree}')" = 4a84c1d4f50523eb0ced3f9ba5fd2a179f0baae8
+          test "$(git rev-parse 'HEAD^{tree}')" = 47a169738711da6b1ce32c0ce0096faeb7111446
           mkdir -p out
           git rev-parse HEAD > out/SOURCE.txt
           git rev-parse 'HEAD^{tree}' >> out/SOURCE.txt
@@ -65,7 +65,7 @@ jobs:
           pe = struct.unpack_from('<I', data, 60)[0]
           assert data[pe:pe+6] == b'PE\0\0\x64\x86'
           assert b'win_unlock mode=' in data and b'curtain_dismiss=' not in data
-          assert all(tag in data for tag in (b"unlock_pipe stage=", b"kuku-unlock-053.diag", b"stage=service_started"))
+          assert all(tag in data for tag in (b"unlock_pipe stage=", b"kuku-unlock-053.diag", b"stage=service_started", b"outside_dismissed", b"wts_short", b"desktop_other", b"non_winlogon_denied"))
           PY
       - name: Checksum
         run: |
