@@ -1,0 +1,105 @@
+name: KuKu Android 055 R3 reconnect test
+on:
+  push:
+    branches: ['test/android-nic-reconnect-055-r3']
+    paths: ['.github/workflows/kuku-android-reconnect-055-r3.yml']
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: '0f4711296ba646c94d37241e6cdf01dcd3d2694d'
+  KUKU_COMMUNITY_BUILD: '1'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_PROFILE_RELEASE_LTO: 'off'
+  NODE_OPTIONS: '--max-old-space-size=6144'
+jobs:
+  build:
+    if: github.repository == 'taogl88/kuku-remote'
+    name: Build android-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = 32880e949826fdd261a974388b4aaf0cd083aee6
+          mkdir -p out
+          git rev-parse HEAD > out/SOURCE.txt
+          git rev-parse 'HEAD^{tree}' >> out/SOURCE.txt
+          rustup default stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test and build UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          node --test src/utils/bookmarkConnectRouting.test.ts src/utils/deviceGrouping.test.ts src/utils/desktopUnlock.test.ts src/utils/stageReconnectGuard.test.ts
+          pnpm run i18n:check
+          pnpm run build
+          test -s dist/index.html
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build and verify controller-only community APK
+        env:
+          KUKU_ANDROID_FLAVOR: controller
+          KUKU_CUSTOM_MOBILE_APP_ID: io.github.taogl88.kukureconnect
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android
+          export NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdk" 'platforms;android-35' 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'ndk;27.0.12077973'
+          test -d "$NDK_HOME"
+          pnpm exec tauri android init --ci
+          pnpm exec tauri icon src-tauri/icons/brand-fullbleed.svg
+          python3 scripts/ci_setup_android_flavors.py controller
+          gradle=src-tauri/gen/android/app/build.gradle.kts
+          grep -F 'versionCode = 1090055' "$gradle"
+          sed -i 's/versionCode = 1090055/versionCode = 1090056/;s/versionName = "0.1.9.055"/versionName = "0.1.9.055-R3"/' "$gradle"
+          sed -i -E 's@(<string name="(app_name|main_activity_title)">)[^<]*</string>@\1KuKu Reconnect Test</string>@' src-tauri/gen/android/app/src/main/res/values/strings.xml
+          pnpm exec tauri android build --apk --split-per-abi --target aarch64 -c '{"build":{"beforeBuildCommand":""}}'
+          mapfile -t files < <(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' -type f)
+          test "${#files[@]}" = 1
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=out/KuKu-Reconnect-055-r3-unsigned.apk
+          "$tools/zipalign" -P 16 4 "${files[0]}" "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/package.txt"
+          grep -F "package: name='io.github.taogl88.kukureconnect'" "$RUNNER_TEMP/package.txt" | tee -a out/APK-VERIFY.txt
+          grep -F "versionCode='1090056' versionName='0.1.9.055-R3'" "$RUNNER_TEMP/package.txt"
+          grep -F "application-label:'KuKu Reconnect Test'" "$RUNNER_TEMP/package.txt" | tee -a out/APK-VERIFY.txt
+          grep -F "native-code: 'arm64-v8a'" "$RUNNER_TEMP/package.txt" | tee -a out/APK-VERIFY.txt
+          "$tools/aapt2" dump permissions "$apk" > out/PERMISSIONS.txt
+          if grep -E 'BIND_ACCESSIBILITY_SERVICE|SYSTEM_ALERT_WINDOW|REQUEST_INSTALL_PACKAGES|FOREGROUND_SERVICE_MEDIA_PROJECTION|QUERY_ALL_PACKAGES|FOREGROUND_SERVICE_CONNECTED_DEVICE|REQUEST_IGNORE_BATTERY_OPTIMIZATIONS|RECORD_AUDIO' out/PERMISSIONS.txt; then exit 1; fi
+      - name: Checksum
+        run: |
+          set -euo pipefail
+          cd out
+          shopt -s nullglob
+          files=(*.apk)
+          test "${#files[@]}" = 1
+          sha256sum "${files[0]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kuku-055-r3-android-arm64
+          path: |
+            out/*.apk
+            out/*.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
