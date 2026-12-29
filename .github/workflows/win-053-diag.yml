@@ -1,0 +1,85 @@
+name: KuKu Windows 053 diagnostics
+on:
+  push:
+    branches: ['test/111-win-diagnostics-053']
+    paths: ['.github/workflows/win-053-diag.yml']
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: '1f0e0abfee2e9778c214c3d55327aaf1a9ea4592'
+  KUKU_COMMUNITY_BUILD: '1'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_PROFILE_RELEASE_LTO: 'off'
+  NODE_OPTIONS: '--max-old-space-size=6144'
+jobs:
+  build:
+    if: github.repository == 'taogl88/kuku-remote'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: windows-x64
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 105
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = 4a84c1d4f50523eb0ced3f9ba5fd2a179f0baae8
+          mkdir -p out
+          git rev-parse HEAD > out/SOURCE.txt
+          git rev-parse 'HEAD^{tree}' >> out/SOURCE.txt
+          rustup default stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build controller UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          node --test src/utils/desktopUnlock.test.ts
+          pnpm run build
+          test -s dist/index.html
+      - name: Build Windows host with embedded UI
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p kuku-remote-app --bin kuku-remote-app --features custom-protocol,community-build
+          cp target/release/kuku-remote-app.exe out/
+          python - <<'PY'
+          import pathlib, struct
+          data = pathlib.Path('out/kuku-remote-app.exe').read_bytes()
+          pe = struct.unpack_from('<I', data, 60)[0]
+          assert data[pe:pe+6] == b'PE\0\0\x64\x86'
+          assert b'win_unlock mode=' in data and b'curtain_dismiss=' not in data
+          assert all(tag in data for tag in (b"unlock_pipe stage=", b"kuku-unlock-053.diag", b"stage=service_started"))
+          PY
+      - name: Checksum
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum *.exe > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kuku-053-diagnostic-${{ matrix.platform }}
+          path: |
+            out/*.exe
+            out/*.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
