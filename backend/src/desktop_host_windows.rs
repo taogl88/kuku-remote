@@ -7255,6 +7255,24 @@ mod desktop_unlock {
     };
     use windows::core::{BSTR, PWSTR};
 
+    // Diagnostic build only. Fixed tags, no UI text, identities, handles or input data.
+    thread_local! {
+        static STAGES: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn stage(tag: &'static str) {
+        STAGES.with_borrow_mut(|tags| {
+            if tags.len() < 64 && tags.last() != Some(&tag) {
+                tags.push(tag);
+            }
+        });
+    }
+
+    fn missing<T>(tag: &'static str) -> Option<T> {
+        stage(tag);
+        None
+    }
+
     fn locked_or_prelogin() -> bool {
         let mut buffer = PWSTR::null();
         let mut bytes = 0;
@@ -7264,6 +7282,7 @@ mod desktop_unlock {
             if WTSQuerySessionInformationW(
                 None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buffer, &mut bytes,
             ).is_err() || buffer.is_null() {
+                stage("wts_query_failed");
                 return false;
             }
             let ok = bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && {
@@ -7278,6 +7297,9 @@ mod desktop_unlock {
                     let is_prelogin = (state.SessionState == WTSActive
                         || state.SessionState == WTSConnected)
                         && state.UserName[0] == 0;
+                    if !is_locked_user && !is_prelogin {
+                        stage("wts_not_locked");
+                    }
                     is_locked_user || is_prelogin
                 }
             };
@@ -7299,20 +7321,20 @@ mod desktop_unlock {
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
             if pid == 0 {
-                return None;
+                return missing("foreground_unavailable");
             }
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().or_else(|| missing("process_open_failed"))?;
             let query = QueryFullProcessImageNameW(
                 process, PROCESS_NAME_WIN32, PWSTR(image.as_mut_ptr()), &mut len,
             );
             let _ = CloseHandle(process);
-            query.ok()?;
+            query.ok().or_else(|| missing("query_image_failed"))?;
             let n = GetSystemDirectoryW(Some(&mut system)) as usize;
             if n == 0 || n >= system.len() {
-                return None;
+                return missing("system_path_failed");
             }
-            let image = String::from_utf16(&image[..len as usize]).ok()?;
-            let system = String::from_utf16(&system[..n]).ok()?;
+            let image = String::from_utf16(&image[..len as usize]).ok().or_else(|| missing("image_decode_failed"))?;
+            let system = String::from_utf16(&system[..n]).ok().or_else(|| missing("system_decode_failed"))?;
             if image.eq_ignore_ascii_case(&format!(r"{system}\LogonUI.exe")) {
                 return Some(LoginSurface::Logon(pid));
             }
@@ -7323,6 +7345,7 @@ mod desktop_unlock {
                     r"{windows}\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe"
                 ))
                 .then_some(LoginSurface::Curtain)
+                .or_else(|| missing("other_foreground"))
         }
     }
 
@@ -7335,33 +7358,50 @@ mod desktop_unlock {
     // None is terminal: the desktop, foreground or credential type could not be verified.
     fn login_field(ui: &IUIAutomation) -> Option<LoginField> {
         if !locked_or_prelogin()
-            || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
+            || !query_active_input_desktop_name().or_else(|| missing("desktop_query_failed"))?.eq_ignore_ascii_case("Winlogon")
         {
-            return None;
+            return missing("desktop_or_lock_check");
         }
         let pid = match login_surface()? {
-            LoginSurface::Curtain => return Some(LoginField::Curtain),
+            LoginSurface::Curtain => {
+                stage("curtain");
+                return Some(LoginField::Curtain);
+            }
             LoginSurface::Logon(pid) => pid,
         };
         unsafe {
-            let field = ui.GetFocusedElement().ok()?;
-            if field.CurrentProcessId().ok()? as u32 != pid {
-                return None;
+            let field = ui.GetFocusedElement().ok().or_else(|| missing("uia_focus_unavailable"))?;
+            if field.CurrentProcessId().ok().or_else(|| missing("uia_pid_unavailable"))? as u32 != pid {
+                return missing("uia_pid_mismatch");
             }
-            if field.CurrentControlType().ok()? != UIA_EditControlTypeId {
+            if field.CurrentControlType().ok().or_else(|| missing("uia_control_unavailable"))? != UIA_EditControlTypeId {
+                stage("logon_non_edit");
                 return Some(LoginField::Waiting);
             }
-            if !field.CurrentIsPassword().ok()?.as_bool()
-                || is_excluded_password_change_label(&field.CurrentName().ok()?.to_string())
+            if !field.CurrentIsPassword().ok().or_else(|| missing("uia_mask_unavailable"))?.as_bool()
             {
-                return None;
+                return missing("unmasked");
             }
-            if !field.CurrentHasKeyboardFocus().ok()?.as_bool()
-                || !field.CurrentIsEnabled().ok()?.as_bool()
-                || field.CurrentIsOffscreen().ok()?.as_bool()
+            if is_excluded_password_change_label(&field.CurrentName().ok().or_else(|| missing("uia_name_unavailable"))?.to_string())
             {
+                return missing("excluded_field");
+            }
+            if !field.CurrentHasKeyboardFocus().ok().or_else(|| missing("uia_keyboard_unavailable"))?.as_bool()
+            {
+                stage("logon_unfocused");
                 return Some(LoginField::Waiting);
             }
+            if !field.CurrentIsEnabled().ok().or_else(|| missing("uia_enabled_unavailable"))?.as_bool()
+            {
+                stage("logon_disabled");
+                return Some(LoginField::Waiting);
+            }
+            if field.CurrentIsOffscreen().ok().or_else(|| missing("uia_visibility_unavailable"))?.as_bool()
+            {
+                stage("logon_offscreen");
+                return Some(LoginField::Waiting);
+            }
+            stage("ready");
             Some(LoginField::Ready(field))
         }
     }
@@ -7476,16 +7516,18 @@ mod desktop_unlock {
         const UNLOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
         let started = std::time::Instant::now();
         let ui: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok().or_else(|| missing("uia_create_failed"))? };
         let mut state = login_field(&ui)?;
         if password.is_none() && !matches!(state, LoginField::Ready(_)) {
             let mut retries = 0;
             if matches!(state, LoginField::Curtain)
                 && started.elapsed() < UNLOCK_BUDGET
                 && !any_visible_logon_edit_focused(&ui)
-                && !send_vk_tap_with_hold(0x20, 30)
             {
-                return None;
+                stage("curtain_dismiss");
+                if !send_vk_tap_with_hold(0x20, 30) {
+                    return missing("curtain_dismiss_failed");
+                }
             }
             for step in 1..=LOCK_CURTAIN_POLL_STEPS {
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -7500,7 +7542,8 @@ mod desktop_unlock {
                     any_visible_logon_edit_focused(&ui),
                 )
                 {
-                    send_vk_tap_with_hold(0x20, 35).then_some(())?;
+                    stage("curtain_retry");
+                    send_vk_tap_with_hold(0x20, 35).then_some(()).or_else(|| missing("curtain_retry_failed"))?;
                     retries += 1;
                 }
             }
@@ -7514,7 +7557,7 @@ mod desktop_unlock {
             match field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
                 Ok(val) => {
                     if val.CurrentIsReadOnly().ok().is_some_and(|ro| ro.as_bool()) {
-                        return None;
+                        return missing("read_only");
                     }
                     Some(val)
                 }
@@ -7565,11 +7608,25 @@ mod desktop_unlock {
 
     pub(crate) fn unlock_password_status(password: Option<&str>) -> DesktopUnlockStatus {
         let mode = if password.is_some() { "submit" } else { "probe" };
+        let started = std::time::Instant::now();
+        STAGES.with_borrow_mut(Vec::clear);
+        let result = checked_unlock(password, mode);
+        let tags = STAGES.with_borrow(|tags| tags.join(","));
+        crate::win_service::record_unlock_diagnostic(&format!(
+            "mode={mode} status={result:?} elapsed_ms={} stages={tags}",
+            started.elapsed().as_millis()
+        ));
+        result
+    }
+
+    fn checked_unlock(password: Option<&str>, mode: &str) -> DesktopUnlockStatus {
         // Bind before COM can create any thread-owned windows.
         if !locked_or_prelogin()
             || !bind_fresh_thread_to_active_input_desktop()
+                .or_else(|| missing("bind_failed"))
                 .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
         {
+            stage("lock_or_bind_check");
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
                 "host.unlock",
@@ -7579,6 +7636,7 @@ mod desktop_unlock {
         }
         unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                stage("com_init_failed");
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "host.unlock",
@@ -7586,6 +7644,7 @@ mod desktop_unlock {
                 );
                 return DesktopUnlockStatus::Rejected;
             }
+            stage("winlogon_bound");
             let result = run(password).unwrap_or(DesktopUnlockStatus::Rejected);
             CoUninitialize();
             kuku_proto::record_diag(

@@ -5088,8 +5088,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn desktop_unlock_status(&self, password: Option<&str>) -> DesktopUnlockStatus {
-        if self.is_shield_paused() || !self.is_desktop_host() || self.active_controller_count() != 1
-        {
+        let denied = if self.is_shield_paused() {
+            Some("shield")
+        } else if !self.is_desktop_host() {
+            Some("not_desktop")
+        } else if self.active_controller_count() != 1 {
+            Some("controller_count")
+        } else {
+            None
+        };
+        if let Some(stage) = denied {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info, "host.unlock", &format!("unlock_guard stage={stage}"),
+            );
             return DesktopUnlockStatus::Rejected;
         }
         #[cfg(target_os = "windows")]

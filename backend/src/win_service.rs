@@ -2144,6 +2144,7 @@ fn run_windows_service_supervisor_loop(sys_dir: &Path) {
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::SERVICE_STOP_PENDING;
     use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+    record_unlock_diagnostic("stage=service_started");
     // Sweep any leftover files in ota_stage from an interrupted Core OTA update.
     if let Ok(entries) = fs::read_dir(sys_dir.join("ota_stage")) {
         for entry in entries.flatten() {
@@ -5779,6 +5780,34 @@ pub fn uac_bridge_dispatch_input(
 /// Unlock is restricted to a fresh verified worker pipe (or in-process when running as the
 /// elevated `--loginwindow-agent` on `winsta0\Winlogon`). The ordinary input connection
 /// may reconnect and replay a request, which is never appropriate for a password.
+// The test operator pre-creates this file beside the protected service image.
+// Never create files in a user directory or propagate diagnostics over the wire.
+#[cfg(target_os = "windows")]
+pub(crate) fn record_unlock_diagnostic(message: &str) {
+    use std::io::Write;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let norm = normalize_win_image_path_for_match(&exe.to_string_lossy());
+    if !win_protected_install_roots().iter().any(|root| {
+        is_path_under_win_root(&norm, &normalize_win_image_path_for_match(root))
+    }) {
+        return;
+    }
+    let path = exe.with_file_name("kuku-unlock-053.diag");
+    if let Ok(mut file) = fs::OpenOptions::new().append(true).open(path) {
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis();
+        let _ = file.write_all(format!("{ts} {message}\n").as_bytes());
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn unlock_pipe_failure<T>(stage: &'static str) -> Option<T> {
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info, "host.unlock", &format!("unlock_pipe stage={stage}"),
+    );
+    None
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<DesktopUnlockStatus> {
     use std::io::{Read, Write};
@@ -5794,7 +5823,7 @@ pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<DesktopUnlock
     }
 
     const ERROR_FILE_NOT_FOUND: u32 = 2;
-    let sid = current_process_session_id_win32()?;
+    let sid = current_process_session_id_win32().or_else(|| unlock_pipe_failure("session"))?;
     let pipe_name = uac_worker_pipe_name(sid);
     let mut pipe = match open_uac_client_named_pipe(&pipe_name, 120) {
         Ok(p) => p,
@@ -5811,16 +5840,16 @@ pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<DesktopUnlock
                     break;
                 }
             }
-            opened?
+            opened.or_else(|| unlock_pipe_failure("worker_start"))?
         }
-        Err(_) => return None,
+        Err(_) => return unlock_pipe_failure("open"),
     };
     let mut pid = 0;
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 || pid == 0 {
-        return None;
+        return unlock_pipe_failure("worker_pid");
     }
-    let worker = inspect_pipe_process_win32(pid).ok()?;
-    let exe = std::env::current_exe().ok()?;
+    let worker = inspect_pipe_process_win32(pid).ok().or_else(|| unlock_pipe_failure("inspect"))?;
+    let exe = std::env::current_exe().ok().or_else(|| unlock_pipe_failure("caller_image"))?;
     let roots = win_protected_install_roots();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
     if !is_uac_pipe_caller_authorized(
@@ -5831,15 +5860,18 @@ pub(crate) fn try_desktop_unlock(password: Option<&str>) -> Option<DesktopUnlock
         worker.elevated,
         &root_refs,
     ) {
-        return None;
+        return unlock_pipe_failure("worker_auth");
     }
     let data = password.unwrap_or_default().as_bytes();
     let mut hdr = [UAC_OP_DESKTOP_UNLOCK, 0, 0, 0, 0];
     hdr[1..].copy_from_slice(&(data.len() as u32).to_le_bytes());
-    pipe.write_all(&hdr).ok()?;
-    pipe.write_all(data).ok()?;
+    pipe.write_all(&hdr).ok().or_else(|| unlock_pipe_failure("header"))?;
+    pipe.write_all(data).ok().or_else(|| unlock_pipe_failure("write"))?;
     let mut result = [0];
-    pipe.read_exact(&mut result).ok()?;
+    pipe.read_exact(&mut result).ok().or_else(|| unlock_pipe_failure("reply"))?;
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info, "host.unlock", "unlock_pipe stage=worker_response",
+    );
     Some(match result[0] {
         1 => DesktopUnlockStatus::Complete,
         2 if password.is_none() => DesktopUnlockStatus::Waiting,

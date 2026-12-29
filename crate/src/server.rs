@@ -20928,9 +20928,9 @@ async fn handle_rpc_text(
                 .as_deref()
                 .and_then(|pk| backend.verify_trusted_controller(pk))
                 .is_some_and(|entry| entry.has_scope("desktop_control"));
-            let allowed = trusted
-                && frame_is_full_aead
-                && subscribed_target.as_deref() == Some(target_id.as_str());
+            let received = Instant::now();
+            let target_matches = subscribed_target.as_deref() == Some(target_id.as_str());
+            let allowed = trusted && frame_is_full_aead && target_matches;
             let password = match payload.into_value() {
                 serde_json::Value::Null => {
                     desktop_unlock.ready = None;
@@ -20960,12 +20960,21 @@ async fn handle_rpc_text(
                 }
             };
             let mut detail = "rejected";
+            let gate = match &password {
+                Some(None) => "probe",
+                Some(Some(_)) => "submit",
+                None if !allowed => "authorization",
+                None => "permit_or_payload",
+            };
             if let Some(password) = password {
                 let probe = password.is_none();
                 let b = Arc::clone(backend);
                 let started = Instant::now();
                 let job = tokio::task::spawn_blocking(move || {
                     if started.elapsed() >= Duration::from_secs(1) {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Info, "host.unlock", "unlock_guard stage=queue_delay",
+                        );
                         return DesktopUnlockStatus::Rejected;
                     }
                     b.desktop_unlock_status(password.as_ref().map(|s| s.as_str()))
@@ -20985,8 +20994,8 @@ async fn handle_rpc_text(
                 kuku_proto::DiagLevel::Info,
                 "host.unlock",
                 &format!(
-                    "rpc desktop_unlock detail={detail} trusted={trusted} full_aead={frame_is_full_aead} attempts={}",
-                    desktop_unlock.attempts
+                    "rpc desktop_unlock detail={detail} trusted={trusted} full_aead={frame_is_full_aead} attempts={} gate={gate} target_matches={target_matches} elapsed_ms={}",
+                    desktop_unlock.attempts, received.elapsed().as_millis()
                 ),
             );
             vec![KrpRpcMessage::ActionOk {
