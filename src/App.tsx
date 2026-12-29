@@ -12133,6 +12133,16 @@ export default function App() {
   const unlockChecked = useRef(new Set<string>());
   const unlockRetryTimerRef = useRef<number | null>(null);
   const [unlockFrame, setUnlockFrame] = useState<{ host: string; target: string } | null>(null);
+  const androidWindowsStage = isAndroidMobile && desktopUnlockStage &&
+    activeTarget?.capabilities.node_kind === "windows_desktop";
+  useEffect(() => {
+    // Retaining the stage across a disconnect must not retain the previous session's unlock or frame.
+    if (!androidWindowsStage || !needsStageAutoReconnect || activeHostConnected ||
+        !activeHostId || activeHostId !== retainedHostIdForReconnect) return;
+    unlockChecked.current.delete(activeHostId);
+    setUnlockFrame(null);
+  }, [androidWindowsStage, needsStageAutoReconnect, activeHostConnected, activeHostId, retainedHostIdForReconnect]);
+
   const unlockPreference = activeHostId ? autoUnlockMap[activeHostId] : undefined;
   useEffect(() => {
     if (!activeHostId || !activeTargetId || !activeHostConnected || !desktopUnlockStage ||
@@ -12961,7 +12971,9 @@ export default function App() {
       );
     }
 
-    let firstFrameNotified = !switchedHost && renderedFramesInSessionRef.current > 0;
+    // Video counters survive same-host reconnects. Only a new live frame can arm unlock again.
+    let firstFrameNotified = !switchedHost && renderedFramesInSessionRef.current > 0 &&
+      (!androidWindowsStage || unlockChecked.current.has(activeHostId));
     const clearFirstFrameWatchdog = () => {
       if (firstFrameWatchdogTimer) {
         window.clearTimeout(firstFrameWatchdogTimer);
